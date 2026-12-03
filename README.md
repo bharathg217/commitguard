@@ -27,9 +27,11 @@ You can combine them: run CommitGuard behind a gateway if you want centralized p
 ## Quick start (demo tracker, 2 minutes)
 
 ```bash
-pip install -e .
+pip install commitguard-mcp      # or, from a clone: pip install -e .
 commitguard seed            # creates commitguard.db with demo issues, including a prompt-injection comment
 ```
+
+The package is `commitguard-mcp` on PyPI; the commands it installs are `commitguard-server` and `commitguard`. (The unrelated `commitguard` package on PyPI is a git-hooks tool.)
 
 Add it to Claude Desktop or Claude Code (`claude mcp add` or your client's MCP config):
 

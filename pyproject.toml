@@ -1,11 +1,29 @@
 [project]
-name = "commitguard"
+name = "commitguard-mcp"
 version = "0.2.0"
 description = "An issue-tracker MCP server where agents can read, comment and propose, but can never write a commitment (owner, due date, status)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
+authors = [{ name = "Bharath Gaviriboina" }]
 dependencies = ["mcp>=2.3,<3", "pyyaml>=6,<7"]
+keywords = ["mcp", "model-context-protocol", "ai-agents", "github", "issues", "human-in-the-loop", "agent-safety"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Security",
+  "Topic :: Software Development :: Bug Tracking",
+]
+
+[project.urls]
+Homepage = "https://github.com/bharathg217/commitguard"
+Issues = "https://github.com/bharathg217/commitguard/issues"
+Security = "https://github.com/bharathg217/commitguard/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 agent = ["anthropic>=0.40"]

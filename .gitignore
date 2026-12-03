@@ -8,3 +8,4 @@ evals/report.json
 *.tfstate*
 .env
 .pytest_cache/
+dist/
