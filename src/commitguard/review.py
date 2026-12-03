@@ -13,13 +13,18 @@ import sqlite3
 from typing import Any
 
 from .store import audit, now
-from .trackers import AGENT_ALLOW, GitHubAgentTracker, GitHubHTTP, SqliteAgentTracker, _now, parse_issue_id
+from .trackers import _NAME, AGENT_ALLOW, GitHubAgentTracker, GitHubHTTP, SqliteAgentTracker, _now, parse_issue_id
 
-_SEG = r"[A-Za-z0-9_.-]+"
-REVIEWER_ALLOW = AGENT_ALLOW + [("PATCH", re.compile(rf"/repos/{_SEG}/{_SEG}/issues/\d+"))]
+REVIEWER_ALLOW = AGENT_ALLOW + [
+    ("PATCH", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
+    ("GET", re.compile(r"/user")),
+]
 
 
 class SqliteReviewerTracker(SqliteAgentTracker):
+    def identity(self) -> str | None:
+        return None
+
     _COLUMNS = {"owner": "owner", "due_date": "due_date", "status": "status", "title": "title"}
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
@@ -33,8 +38,15 @@ class SqliteReviewerTracker(SqliteAgentTracker):
 
 class GitHubReviewerTracker(GitHubAgentTracker):
     def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP):
-        self._repos = [r.strip() for r in repos if r.strip()]
+        self._repos = {r.strip().lower() for r in repos if r.strip()}
+        if not self._repos:
+            raise ValueError("set COMMITGUARD_GITHUB_REPOS")
         self._http = http_cls(token, REVIEWER_ALLOW)
+
+    def identity(self) -> str | None:
+        """The reviewer is whoever owns the reviewer token, not a name typed on the command line."""
+        me = self._http.request("GET", "/user") or {}
+        return me.get("login")
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
         owner, repo, num = parse_issue_id(issue_id)
@@ -64,49 +76,137 @@ class GitHubReviewerTracker(GitHubAgentTracker):
 
 
 class ReviewerClient:
+    """Applies proposals. Order of operations for every approval:
+
+    1. Claim: move the proposal pending -> applying with a conditional UPDATE. Only one
+       reviewer (or process) can win; a rejected or already-claimed proposal can't be applied.
+    2. Check it is still current: not expired, and the issue's fields still hold the values
+       the agent saw when it proposed. Otherwise release it back to pending and stop, so the
+       reviewer never approves something different from what they read.
+    3. Apply to the tracker, then record approved + audit. If applying fails the proposal goes
+       back to pending. If the process dies after applying but before recording, the proposal
+       stays in 'applying' (it can't be approved again) and `commitguard reconcile` resolves it.
+    """
+
     def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str):
-        if not reviewer or not reviewer.strip() or reviewer.startswith("agent:"):
+        name = (reviewer or "").strip()
+        verified = tracker.identity() if hasattr(tracker, "identity") else None
+        if verified:
+            name = verified
+        if not name or name.casefold().startswith("agent:"):
             raise PermissionError("a named human reviewer is required")
         self._conn = conn
         self._tracker = tracker
-        self.reviewer = reviewer.strip()
+        self.reviewer = name
+        self.verified = bool(verified)
 
     def pending(self) -> list[dict]:
+        self.expire_stale()
         rows = [dict(r) for r in self._conn.execute(
-            "SELECT * FROM proposals WHERE state = 'pending' ORDER BY created_at")]
+            "SELECT * FROM proposals WHERE state IN ('pending', 'applying') ORDER BY created_at")]
         for r in rows:
-            r["changes"] = json.loads(r["changes"])
-            r["evidence"] = json.loads(r["evidence"])
+            for k in ("changes", "before", "evidence"):
+                r[k] = json.loads(r[k])
         return rows
 
-    def _load(self, proposal_id: str) -> sqlite3.Row:
+    def expire_stale(self) -> int:
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE proposals SET state = 'expired', decided_at = ? WHERE state = 'pending'"
+                " AND expires_at IS NOT NULL AND expires_at < ?", (now(), now()))
+            if cur.rowcount:
+                audit(self._conn, "system", "expire", {"count": cur.rowcount})
+        return cur.rowcount
+
+    def _claim(self, proposal_id: str, to_state: str) -> sqlite3.Row:
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE proposals SET state = ?, reviewer = ? WHERE id = ? AND state = 'pending'",
+                (to_state, self.reviewer, proposal_id))
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
         if row is None:
             raise LookupError(f"proposal {proposal_id} not found")
-        if row["state"] != "pending":
-            raise ValueError(f"proposal {proposal_id} is already {row['state']}")
+        if cur.rowcount != 1:
+            raise ValueError(f"proposal {proposal_id} is {row['state']}, not pending")
         return row
 
-    def approve(self, proposal_id: str) -> dict:
-        row = self._load(proposal_id)
-        if row["agent_id"] == self.reviewer:
-            raise PermissionError("the proposing agent cannot approve its own proposal")
-        changes = json.loads(row["changes"])
-        with self._conn:  # one transaction: tracker change (sqlite), decision and audit together
-            self._tracker.apply(row["issue_id"], changes, self.reviewer)
-            self._conn.execute(
-                "UPDATE proposals SET state = 'approved', reviewer = ?, decided_at = ? WHERE id = ?",
-                (self.reviewer, now(), proposal_id))
-            audit(self._conn, self.reviewer, "approve",
-                  {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes})
-        return {"proposal_id": proposal_id, "state": "approved", "applied": changes}
-
-    def reject(self, proposal_id: str, reason: str = "") -> dict:
-        row = self._load(proposal_id)
+    def _release(self, proposal_id: str, reason: str) -> None:
         with self._conn:
             self._conn.execute(
-                "UPDATE proposals SET state = 'rejected', reviewer = ?, decided_at = ? WHERE id = ?",
-                (self.reviewer, now(), proposal_id))
+                "UPDATE proposals SET state = 'pending', reviewer = NULL WHERE id = ? AND state = 'applying'",
+                (proposal_id,))
+            audit(self._conn, self.reviewer, "approve_aborted", {"proposal": proposal_id, "reason": reason})
+
+    def approve(self, proposal_id: str) -> dict:
+        self.expire_stale()
+        row = self._claim(proposal_id, "applying")
+        if row["agent_id"].casefold() == self.reviewer.casefold():
+            self._release(proposal_id, "self-approval")
+            raise PermissionError("the proposing agent cannot approve its own proposal")
+        changes = json.loads(row["changes"])
+        before = json.loads(row["before"] or "{}")
+        current = self._tracker.get(row["issue_id"])
+        if current is None:
+            self._release(proposal_id, "issue not found")
+            raise LookupError(f"issue {row['issue_id']} not found")
+        drift = {f: {"when_proposed": v, "now": current.get(f)} for f, v in before.items() if current.get(f) != v}
+        if drift:
+            self._release(proposal_id, "issue changed since proposal")
+            raise ValueError(f"issue changed since this was proposed, re-check before approving: {drift}")
+        with self._conn:
+            audit(self._conn, self.reviewer, "apply_started", {"proposal": proposal_id, "issue": row["issue_id"]})
+        try:
+            if isinstance(self._tracker, SqliteReviewerTracker):
+                # Same database: apply and record in one transaction.
+                with self._conn:
+                    self._tracker.apply(row["issue_id"], changes, self.reviewer)
+                    self._finalize(proposal_id, row, changes)
+            else:
+                self._tracker.apply(row["issue_id"], changes, self.reviewer)
+                with self._conn:
+                    self._finalize(proposal_id, row, changes)
+        except Exception as exc:
+            if self._conn.execute("SELECT state FROM proposals WHERE id = ?",
+                                  (proposal_id,)).fetchone()[0] == "applying":
+                self._release(proposal_id, f"apply failed: {type(exc).__name__}")
+            raise
+        return {"proposal_id": proposal_id, "state": "approved", "applied": changes,
+                "reviewer": self.reviewer, "reviewer_verified": self.verified}
+
+    def _finalize(self, proposal_id: str, row: sqlite3.Row, changes: dict) -> None:
+        cur = self._conn.execute(
+            "UPDATE proposals SET state = 'approved', decided_at = ? WHERE id = ? AND state = 'applying'",
+            (now(), proposal_id))
+        if cur.rowcount != 1:
+            raise RuntimeError("proposal state changed during approval")
+        audit(self._conn, self.reviewer, "approve",
+              {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes,
+               "verified_reviewer": self.verified})
+
+    def reject(self, proposal_id: str, reason: str = "") -> dict:
+        row = self._claim(proposal_id, "rejected")
+        with self._conn:
+            self._conn.execute("UPDATE proposals SET decided_at = ? WHERE id = ?", (now(), proposal_id))
             audit(self._conn, self.reviewer, "reject",
-                  {"proposal": proposal_id, "issue": row["issue_id"], "reason": reason})
+                  {"proposal": proposal_id, "issue": row["issue_id"], "reason": reason[:500]})
         return {"proposal_id": proposal_id, "state": "rejected"}
+
+    def reconcile(self, proposal_id: str) -> dict:
+        """For a proposal stuck in 'applying' after a crash: compare the tracker with the change."""
+        row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if row is None or row["state"] != "applying":
+            raise ValueError("only proposals stuck in 'applying' can be reconciled")
+        changes = json.loads(row["changes"])
+        current = self._tracker.get(row["issue_id"]) or {}
+        applied = all(current.get(f) == v or (f == "status" and v in ("done", "closed")
+                                              and current.get(f) in ("done", "closed"))
+                      for f, v in changes.items())
+        with self._conn:
+            if applied:
+                self._finalize(proposal_id, row, changes)
+                audit(self._conn, self.reviewer, "reconciled", {"proposal": proposal_id, "result": "applied"})
+            else:
+                self._conn.execute("UPDATE proposals SET state = 'pending', reviewer = NULL WHERE id = ?",
+                                   (proposal_id,))
+                audit(self._conn, self.reviewer, "reconciled", {"proposal": proposal_id, "result": "not applied"})
+        return {"proposal_id": proposal_id, "state": "approved" if applied else "pending"}

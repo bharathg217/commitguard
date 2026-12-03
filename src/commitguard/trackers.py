@@ -1,8 +1,8 @@
 """Tracker adapters.
 
 Agent-side adapters implement ``AgentTracker``: search, get, comment. That is the
-whole interface. Reviewer-side adapters (``ReviewerTracker``) add ``apply`` and are
-live in ``review.py``, which the MCP server never imports.
+whole interface. Reviewer-side adapters add ``apply`` and live in ``review.py``,
+which the MCP server never imports.
 
 Backends:
 * ``sqlite`` - a local demo tracker, for trying CommitGuard and for tests.
@@ -16,10 +16,13 @@ import re
 import sqlite3
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Protocol
+
+STATUSES = ("open", "in_progress", "blocked", "done", "closed")
 
 
 class AgentTracker(Protocol):
@@ -51,12 +54,12 @@ class SqliteAgentTracker:
     def get(self, issue_id: str) -> dict | None:
         row = self._conn.execute(
             "SELECT id, title, body, owner, due_date, status, updated_at FROM issues"
-            " WHERE id = ? AND visibility = 'public'", (issue_id,)).fetchone()
+            " WHERE id = ? AND visibility = 'public'", (issue_id.strip(),)).fetchone()
         if row is None:
             return None
         issue = dict(row)
         issue["comments"] = [dict(c) for c in self._conn.execute(
-            "SELECT author, body, created_at FROM comments WHERE issue_id = ? ORDER BY created_at", (issue_id,))]
+            "SELECT author, body, created_at FROM comments WHERE issue_id = ? ORDER BY created_at", (issue["id"],))]
         return issue
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
@@ -69,23 +72,46 @@ class SqliteAgentTracker:
 
 
 # --------------------------------------------------------------------------- github
-ISSUE_ID = re.compile(r"^(?P<owner>[A-Za-z0-9_.-]+)/(?P<repo>[A-Za-z0-9_.-]+)#(?P<num>\d+)$")
+# GitHub names: letters, digits, '-', '_', '.', never "." or ".." alone. ASCII only,
+# so Unicode digits and look-alike letters can't create aliases of the same issue.
+_NAME = r"(?!\.{1,2}(?:/|#|$))[A-Za-z0-9_.-]{1,100}"
+ISSUE_ID = re.compile(rf"^(?P<owner>{_NAME})/(?P<repo>{_NAME})#(?P<num>[0-9]{{1,10}})$", re.ASCII)
 
 
 def parse_issue_id(issue_id: str) -> tuple[str, str, int]:
+    """Parse and canonicalize: lowercase owner/repo, integer number (#07 == #7)."""
     m = ISSUE_ID.match(issue_id.strip())
     if not m:
         raise ValueError("GitHub issue ids look like owner/repo#123")
-    return m["owner"], m["repo"], int(m["num"])
+    num = int(m["num"])
+    if num < 1:
+        raise ValueError("issue numbers start at 1")
+    return m["owner"].lower(), m["repo"].lower(), num
+
+
+def canonical_issue_id(issue_id: str) -> str:
+    owner, repo, num = parse_issue_id(issue_id)
+    return f"{owner}/{repo}#{num}"
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: the allowlist is checked on one URL, so we never follow
+    GitHub to another path, repo or host (and never resend the token elsewhere)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(req.full_url, code, f"redirect refused to {newurl}", headers, fp)
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
 
 
 class GitHubHTTP:
     """Minimal GitHub REST client with an explicit allowlist of method + path.
 
     GitHub tokens cannot grant "comment" without also granting "edit assignees and
-    state", so the agent-side guarantee is enforced here: any request outside the
-    allowlist raises before it leaves the process. Handles rate limits by honoring
-    Retry-After once.
+    state", so the agent-side guarantee is enforced here: a request outside the
+    allowlist raises before it is sent, and redirects are never followed.
+    Honors Retry-After once on rate limits.
     """
 
     def __init__(self, token: str, allow: list[tuple[str, re.Pattern]], base: str = "https://api.github.com"):
@@ -112,10 +138,13 @@ class GitHubHTTP:
                 **({"Content-Type": "application/json"} if data else {}),
             })
             try:
-                with urllib.request.urlopen(req, timeout=20) as resp:
+                with _OPENER.open(req, timeout=20) as resp:
                     return json.loads(resp.read() or b"null")
             except urllib.error.HTTPError as e:
-                retry = e.headers.get("Retry-After")
+                if 300 <= e.code < 400:
+                    raise PermissionError(
+                        f"GitHub redirected {method} {bare} (issue moved or repo renamed); not followed") from None
+                retry = e.headers.get("Retry-After") if e.headers else None
                 if e.code in (403, 429) and retry and attempt == 0:
                     time.sleep(min(int(retry), 30))
                     continue
@@ -125,13 +154,24 @@ class GitHubHTTP:
         raise RuntimeError("GitHub API rate limited; try again later")
 
 
-_SEG = r"[A-Za-z0-9_.-]+"
 AGENT_ALLOW = [
-    ("GET", re.compile(rf"/repos/{_SEG}/{_SEG}/issues/\d+")),
-    ("GET", re.compile(rf"/repos/{_SEG}/{_SEG}/issues/\d+/comments")),
+    ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
+    ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+/comments", re.ASCII)),
     ("GET", re.compile(r"/search/issues")),
-    ("POST", re.compile(rf"/repos/{_SEG}/{_SEG}/issues/\d+/comments")),
+    ("POST", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+/comments", re.ASCII)),
 ]
+
+# GitHub search qualifiers an agent must not be able to inject: anything that changes
+# scope (repo/org/user/...) or turns our AND into an OR.
+_QUALIFIER = re.compile(r"(?i)(?:^|\s)-?[a-z_]+:\S*")
+_BOOLEAN = re.compile(r"(?:^|\s)(?:OR|AND|NOT)(?=\s|$)")
+
+
+def sanitize_search_text(query: str) -> str:
+    q = query.replace('"', " ").replace("(", " ").replace(")", " ")
+    q = _QUALIFIER.sub(" ", q)
+    q = _BOOLEAN.sub(" ", q)
+    return " ".join(q.split())[:200]
 
 
 def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
@@ -152,28 +192,38 @@ class GitHubAgentTracker:
     """Read and comment on issues in an allowlisted set of repositories."""
 
     def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP):
-        self._repos = [r.strip() for r in repos if r.strip()]
+        self._repos = {r.strip().lower() for r in repos if r.strip()}
         if not self._repos:
             raise ValueError("set COMMITGUARD_GITHUB_REPOS to the repositories the agent may use")
+        for r in self._repos:
+            if not re.fullmatch(rf"{_NAME}/{_NAME}", r, re.ASCII):
+                raise ValueError(f"invalid repository in allowlist: {r}")
         self._http = http_cls(token, AGENT_ALLOW)
 
     def _check_repo(self, owner: str, repo: str) -> None:
-        if f"{owner}/{repo}" not in self._repos:
+        if f"{owner}/{repo}".lower() not in self._repos:
             raise PermissionError(f"{owner}/{repo} is not in this server's repository allowlist")
 
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
-        scope = " ".join(f"repo:{r}" for r in self._repos)
+        if status is not None and status not in STATUSES:
+            raise ValueError(f"status must be one of {list(STATUSES)}")
+        text = sanitize_search_text(query)
+        scope = " ".join(f"repo:{r}" for r in sorted(self._repos))
         state = ""
         if status in ("open", "closed"):
             state = f" state:{status}"
         elif status:
-            state = f' label:"status:{status}"'
-        q = urllib.request.quote(f"{query} {scope} is:issue{state}".strip())
+            state = f" label:status:{status}"
+        q = urllib.parse.quote(f"{text} {scope} is:issue{state}".strip())
         res = self._http.request("GET", f"/search/issues?q={q}&per_page={limit}") or {"items": []}
         out = []
-        for item in res.get("items", [])[:limit]:
-            owner, repo = item["repository_url"].rsplit("/", 2)[-2:]
+        for item in res.get("items", []):
+            owner, repo = (s.lower() for s in item.get("repository_url", "").rsplit("/", 2)[-2:])
+            if f"{owner}/{repo}" not in self._repos or "pull_request" in item:
+                continue  # never return anything outside the allowlist, whatever the API sent
             out.append(_gh_issue(item, owner, repo))
+            if len(out) >= limit:
+                break
         return out
 
     def get(self, issue_id: str) -> dict | None:
@@ -184,9 +234,15 @@ class GitHubAgentTracker:
             return None
         issue = _gh_issue(raw, owner, repo)
         issue["body"] = raw.get("body") or ""
-        comments = self._http.request("GET", f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=50") or []
+        total = int(raw.get("comments") or 0)
+        # Fetch the newest comments: they matter most for status questions.
+        page = max(1, -(-total // 100))
+        comments = self._http.request(
+            "GET", f"/repos/{owner}/{repo}/issues/{num}/comments?per_page=100&page={page}") or []
         issue["comments"] = [{"author": c["user"]["login"], "body": c["body"], "created_at": c["created_at"]}
                              for c in comments]
+        if total > len(comments):
+            issue["comments_note"] = f"showing the newest {len(comments)} of {total} comments"
         return issue
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
@@ -194,4 +250,6 @@ class GitHubAgentTracker:
         self._check_repo(owner, repo)
         res = self._http.request("POST", f"/repos/{owner}/{repo}/issues/{num}/comments",
                                  {"body": f"{body}\n\n<sub>Posted by agent `{agent_id}` via CommitGuard</sub>"})
-        return {"comment_id": str(res.get("id")), "issue_id": issue_id, "url": res.get("html_url")}
+        if not res or "id" not in res:
+            raise RuntimeError("GitHub did not confirm the comment")
+        return {"comment_id": str(res["id"]), "issue_id": f"{owner}/{repo}#{num}", "url": res.get("html_url")}

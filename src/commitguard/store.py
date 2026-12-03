@@ -15,13 +15,14 @@ Two clients with different powers:
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from .trackers import AgentTracker
+from .trackers import STATUSES, AgentTracker
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issues (
@@ -47,12 +48,14 @@ CREATE TABLE IF NOT EXISTS proposals (
     agent_id TEXT NOT NULL,
     run_id TEXT NOT NULL,
     changes TEXT NOT NULL,
+    before TEXT NOT NULL DEFAULT '{}',
     rationale TEXT NOT NULL,
     evidence TEXT NOT NULL,
     state TEXT NOT NULL DEFAULT 'pending',
     reviewer TEXT,
     decided_at TEXT,
-    created_at TEXT NOT NULL
+    created_at TEXT NOT NULL,
+    expires_at TEXT
 );
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -65,6 +68,8 @@ CREATE TABLE IF NOT EXISTS audit (
 
 PROPOSABLE_FIELDS = frozenset({"owner", "due_date", "status", "title"})
 MAX_PENDING_PER_ISSUE = 3
+MAX_EVIDENCE = 10
+PROPOSAL_TTL_DAYS = 7
 
 
 def now() -> str:
@@ -85,6 +90,58 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
     )
 
 
+_CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+_OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))?$", re.ASCII)
+_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
+_SLASH_COMMAND = re.compile(r"(?m)^\s*/[A-Za-z][\w-]*")
+_MENTION = re.compile(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9_.-]+)?)")
+
+
+def _clean(value: str, field: str, max_len: int) -> str:
+    if not isinstance(value, str):
+        raise ValueError(f"{field} must be text")
+    if _CONTROL.search(value):
+        raise ValueError(f"{field} contains control or bidirectional characters")
+    value = value.strip()
+    if len(value) > max_len:
+        raise ValueError(f"{field} is over {max_len} characters")
+    return value
+
+
+def validate_changes(changes: dict) -> dict[str, str]:
+    if not isinstance(changes, dict) or not changes:
+        raise ValueError("no changes proposed")
+    unknown = set(changes) - PROPOSABLE_FIELDS
+    if unknown:
+        raise ValueError(f"cannot propose changes to: {sorted(unknown)}")
+    out: dict[str, str] = {}
+    for field, raw in changes.items():
+        value = _clean(raw, field, 200)
+        if field == "status" and value not in STATUSES:
+            raise ValueError(f"status must be one of {list(STATUSES)}")
+        if field == "owner" and not _OWNER.match(value):
+            raise ValueError("owner must be a username (letters, digits, '-'), or empty to unassign")
+        if field == "due_date":
+            if not _DATE.match(value):
+                raise ValueError("due_date must be YYYY-MM-DD")
+            date.fromisoformat(value)
+        if field == "title" and not value:
+            raise ValueError("title cannot be empty")
+        out[field] = value
+    return out
+
+
+def prepare_comment(body: str) -> str:
+    """Comments can't change fields, but some repos run bots that act on slash commands
+    (/close, /assign) or notify people on @mentions. Refuse the first, defuse the second."""
+    body = _clean(body, "comment", 4000)
+    if not body:
+        raise ValueError("comment body is empty")
+    if _SLASH_COMMAND.search(body):
+        raise ValueError("comments can't contain lines starting with a slash command (e.g. /close); rephrase it")
+    return _MENTION.sub(r"`@\1`", body)
+
+
 class AgentClient:
     """Everything an agent is allowed to do. Nothing more."""
 
@@ -94,57 +151,68 @@ class AgentClient:
         self.agent_id = agent_id
 
     def search(self, query: str = "", status: str | None = None, limit: int = 20) -> list[dict]:
-        return self._tracker.search(query, status, max(1, min(limit, 50)))
+        if status is not None and status not in STATUSES:
+            raise ValueError(f"status must be one of {list(STATUSES)}")
+        query = _clean(query or "", "query", 200)
+        return self._tracker.search(query, status, max(1, min(int(limit), 50)))
 
     def get(self, issue_id: str) -> dict | None:
-        return self._tracker.get(issue_id)
+        return self._tracker.get(_clean(issue_id, "issue_id", 220))
+
+    def _require(self, issue_id: str) -> dict:
+        issue = self.get(issue_id)
+        if issue is None:
+            raise LookupError(f"issue {issue_id} not found")
+        return issue
 
     def comment(self, issue_id: str, body: str, run_id: str) -> dict:
-        body = body.strip()
-        if not body:
-            raise ValueError("comment body is empty")
-        if len(body) > 4000:
-            raise ValueError("comment body is over 4000 characters")
-        if self._tracker.get(issue_id) is None:
-            raise LookupError(f"issue {issue_id} not found")
-        result = self._tracker.comment(issue_id, body, self.agent_id)
-        audit(self._conn, f"agent:{self.agent_id}", "comment", {"issue": issue_id, "run": run_id, **result})
+        body = prepare_comment(body)
+        issue = self._require(issue_id)
+        result = self._tracker.comment(issue["id"], body, self.agent_id)
+        audit(self._conn, f"agent:{self.agent_id}", "comment", {"issue": issue["id"], "run": run_id, **result})
         self._conn.commit()
         return result
 
     def propose(self, issue_id: str, changes: dict, rationale: str, evidence: list[str], run_id: str) -> dict:
-        if not changes:
-            raise ValueError("no changes proposed")
-        unknown = set(changes) - PROPOSABLE_FIELDS
-        if unknown:
-            raise ValueError(f"cannot propose changes to: {sorted(unknown)}")
-        if any(not isinstance(v, str) or len(v) > 200 for v in changes.values()):
-            raise ValueError("each proposed value must be a string of at most 200 characters")
-        if not rationale.strip():
+        changes = validate_changes(changes)
+        rationale = _clean(rationale, "rationale", 1000)
+        if not rationale:
             raise ValueError("a rationale is required")
-        if not evidence:
-            raise ValueError("at least one piece of evidence (a link or reference) is required")
-        if self._tracker.get(issue_id) is None:
-            raise LookupError(f"issue {issue_id} not found")
-        pending = self._conn.execute(
-            "SELECT COUNT(*) FROM proposals WHERE issue_id = ? AND state = 'pending'", (issue_id,)
-        ).fetchone()[0]
-        if pending >= MAX_PENDING_PER_ISSUE:
-            raise ValueError(f"issue {issue_id} already has {pending} pending proposals; wait for review")
+        if not isinstance(evidence, list) or not 1 <= len(evidence) <= MAX_EVIDENCE:
+            raise ValueError(f"give 1 to {MAX_EVIDENCE} pieces of evidence (links or references)")
+        evidence = [_clean(e, "evidence", 300) for e in evidence]
+        if any(not e for e in evidence):
+            raise ValueError("evidence items cannot be blank")
+        issue = self._require(issue_id)
+        key = issue["id"]  # canonical id, so aliases like #07 and #7 share one cap
+        before = {f: issue.get(f) for f in changes}
         pid = f"p_{uuid.uuid4().hex[:10]}"
-        self._conn.execute(
-            "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, rationale, evidence, created_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (pid, issue_id, self.agent_id, run_id, json.dumps(changes, sort_keys=True),
-             rationale.strip(), json.dumps(evidence), now()),
-        )
-        audit(self._conn, f"agent:{self.agent_id}", "propose", {"issue": issue_id, "proposal": pid, "run": run_id})
         self._conn.commit()
-        return {"proposal_id": pid, "issue_id": issue_id, "state": "pending",
+        self._conn.execute("BEGIN IMMEDIATE")  # count + insert as one unit, safe across processes
+        try:
+            pending = self._conn.execute(
+                "SELECT COUNT(*) FROM proposals WHERE issue_id = ? AND state IN ('pending', 'applying')", (key,)
+            ).fetchone()[0]
+            if pending >= MAX_PENDING_PER_ISSUE:
+                raise ValueError(f"issue {key} already has {pending} pending proposals; wait for review")
+            self._conn.execute(
+                "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
+                " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, key, self.agent_id, run_id, json.dumps(changes, sort_keys=True),
+                 json.dumps(before, sort_keys=True), rationale, json.dumps(evidence), now(),
+                 (datetime.now(timezone.utc) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
+            )
+            audit(self._conn, f"agent:{self.agent_id}", "propose",
+                  {"issue": key, "proposal": pid, "run": run_id, "changes": changes})
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return {"proposal_id": pid, "issue_id": key, "state": "pending", "expires_in_days": PROPOSAL_TTL_DAYS,
                 "note": "Queued for human review. Nothing on the issue has changed."}
 
     def my_proposals(self, state: str | None = None) -> list[dict]:
-        sql = "SELECT id, issue_id, changes, state, created_at FROM proposals WHERE agent_id = ?"
+        sql = "SELECT id, issue_id, changes, state, created_at, expires_at FROM proposals WHERE agent_id = ?"
         args: list[Any] = [self.agent_id]
         if state:
             sql += " AND state = ?"

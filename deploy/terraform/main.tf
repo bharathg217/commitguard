@@ -1,10 +1,16 @@
-# CommitGuard on Google Cloud Run, with a BigQuery dataset for run logs.
+# CommitGuard demo deployment on Google Cloud Run (fits the free tier at demo traffic).
+#
+# What this deploys: the MCP server over streamable HTTP with the built-in demo tracker,
+# seeded on start. State lives on the instance and resets when it scales to zero, so this
+# is a live demo, not a production queue.
+#
+# For real teams today, run CommitGuard locally (stdio) next to your MCP client, with the
+# reviewer CLI on the same machine. A shared Postgres queue for hosted use is on the roadmap.
 #
 # Secure defaults:
-#   - The service is NOT public. Callers need roles/run.invoker (IAM-authenticated).
-#   - The agent's GitHub token lives in Secret Manager and is mounted only into this service.
-#   - The service runs as its own service account with no other permissions.
-#   - The reviewer token is never deployed: approvals run from a human's machine with the CLI.
+#   - Private: only principals in invoker_members can call it (IAM-authenticated).
+#   - Its own service account with no permissions on anything else.
+#   - One instance at most, so it can't run up a bill or split state.
 
 terraform {
   required_version = ">= 1.5"
@@ -16,20 +22,16 @@ terraform {
 variable "project_id" { type = string }
 variable "region" {
   type    = string
-  default = "asia-south1"
+  default = "us-central1" # Cloud Run's free tier applies in Tier 1 regions such as us-central1
 }
 variable "image" {
   type        = string
-  description = "Container image, e.g. asia-south1-docker.pkg.dev/PROJECT/commitguard/server:0.1.0"
-}
-variable "github_repos" {
-  type        = string
-  description = "Comma-separated repositories the agent may read and comment on, e.g. acme/app,acme/api"
+  description = "Container image, e.g. us-central1-docker.pkg.dev/PROJECT/commitguard/server:0.2.0"
 }
 variable "invoker_members" {
   type        = list(string)
   default     = []
-  description = "Principals allowed to call the server, e.g. [\"serviceAccount:agent-runner@PROJECT.iam.gserviceaccount.com\"]"
+  description = "Principals allowed to call the server, e.g. [\"user:you@example.com\"]"
 }
 
 provider "google" {
@@ -38,59 +40,41 @@ provider "google" {
 }
 
 resource "google_service_account" "commitguard" {
-  account_id   = "commitguard-server"
-  display_name = "CommitGuard MCP server"
-}
-
-resource "google_secret_manager_secret" "agent_token" {
-  secret_id = "commitguard-agent-github-token"
-  replication {
-    auto {}
-  }
-}
-
-resource "google_secret_manager_secret_iam_member" "server_reads_token" {
-  secret_id = google_secret_manager_secret.agent_token.id
-  role      = "roles/secretmanager.secretAccessor"
-  member    = "serviceAccount:${google_service_account.commitguard.email}"
+  account_id   = "commitguard-demo"
+  display_name = "CommitGuard demo MCP server"
 }
 
 resource "google_cloud_run_v2_service" "commitguard" {
-  name     = "commitguard"
+  name     = "commitguard-demo"
   location = var.region
-  ingress  = "INGRESS_TRAFFIC_ALL"
+  ingress  = "INGRESS_TRAFFIC_ALL" # reachable, but every request still needs IAM (no allUsers binding)
 
   template {
     service_account = google_service_account.commitguard.email
     scaling {
       min_instance_count = 0
-      max_instance_count = 2
+      max_instance_count = 1
     }
     containers {
       image = var.image
       env {
         name  = "COMMITGUARD_BACKEND"
-        value = "github"
+        value = "sqlite"
       }
       env {
-        name  = "COMMITGUARD_GITHUB_REPOS"
-        value = var.github_repos
+        name  = "COMMITGUARD_SEED_DEMO"
+        value = "1"
       }
       env {
-        name = "COMMITGUARD_GITHUB_TOKEN"
-        value_source {
-          secret_key_ref {
-            secret  = google_secret_manager_secret.agent_token.secret_id
-            version = "latest"
-          }
-        }
+        name  = "COMMITGUARD_AGENT_ID"
+        value = "demo-agent"
       }
       resources {
-        limits = { cpu = "1", memory = "512Mi" }
+        limits   = { cpu = "1", memory = "512Mi" }
+        cpu_idle = true
       }
     }
   }
-  depends_on = [google_secret_manager_secret_iam_member.server_reads_token]
 }
 
 resource "google_cloud_run_v2_service_iam_member" "invokers" {
@@ -101,16 +85,17 @@ resource "google_cloud_run_v2_service_iam_member" "invokers" {
   member   = each.value
 }
 
+# Run logs: the JSONL shape loads straight into this table with a free batch load job
+# (bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runlog.jsonl).
 resource "google_bigquery_dataset" "runs" {
-  dataset_id                 = "commitguard"
-  location                   = var.region
-  default_table_expiration_ms = 1000 * 60 * 60 * 24 * 90 # keep raw run logs 90 days
+  dataset_id = "commitguard"
+  location   = "US"
 }
 
 resource "google_bigquery_table" "runlog" {
   dataset_id          = google_bigquery_dataset.runs.dataset_id
   table_id            = "runlog"
-  deletion_protection = false
+  deletion_protection = true
   time_partitioning {
     type  = "DAY"
     field = "at"

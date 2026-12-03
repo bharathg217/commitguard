@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from commitguard import COMMITMENT_FIELDS
-from commitguard.cli import seed
+from commitguard.demo import seed
 from commitguard.review import REVIEWER_ALLOW, ReviewerClient, SqliteReviewerTracker
 from commitguard.runlog import RunLog
 from commitguard.server import build_server
@@ -73,6 +73,18 @@ def test_agent_side_sql_never_writes_commitment_columns():
         text = (SRC / name).read_text()
         for stmt in re.findall(r"UPDATE\s+issues\s+SET[^\"']*", text, flags=re.I):
             pytest.fail(f"{name} contains an UPDATE on issues: {stmt}")
+
+
+def test_server_never_loads_review_code_even_transitively():
+    import subprocess, sys
+    code = ("import sys; sys.path.insert(0, 'src'); import commitguard.server as s; "
+            "import os; os.environ['COMMITGUARD_SEED_DEMO']='0'; "
+            "print('commitguard.review' in sys.modules)")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                         cwd=str(SRC.parents[1])).stdout.strip()
+    assert out == "False"
+    # main() may lazily import demo data; that module must not pull in review code either.
+    assert "review" not in (SRC / "demo.py").read_text()
 
 
 def test_server_never_imports_review_module():

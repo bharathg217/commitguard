@@ -2,14 +2,21 @@
 
 ## What CommitGuard guarantees
 
-An agent connected to CommitGuard cannot set an issue's owner, due date or status, regardless of its input. Proposals only take effect when a named human approves them with the review CLI.
+An agent connected to CommitGuard cannot set an issue's owner, due date, status or title, regardless of its input. Proposals only take effect when a reviewer approves them with the review CLI, and only if the issue hasn't changed since the proposal was filed.
+
+With the GitHub backend, the agent can only read and comment on the repositories in `COMMITGUARD_GITHUB_REPOS`. Requests to any other path are refused before they are sent, redirects are never followed, and search results from other repositories are dropped.
 
 ## What it doesn't guarantee
 
-- It doesn't stop an agent from writing a misleading or poorly judged **comment**. Comments are capped at 4,000 characters and attributed to the agent, and the quality evals check tone and accuracy.
-- With the GitHub backend, the agent token technically has Issues write permission, because GitHub has no comment-only scope. The agent-side HTTP allowlist is what blocks other writes. Keep the agent token on the server only, scope it to the repositories you list in `COMMITGUARD_GITHUB_REPOS`, and rotate it regularly.
+- It doesn't stop an agent from writing a misleading or poorly judged **comment**. Comments are capped at 4,000 characters, attributed to the agent, can't contain slash-command lines, and post @mentions without notifying anyone. The quality evals check tone and accuracy.
+- With the GitHub backend, the agent token technically has Issues write permission, because GitHub has no comment-only scope. The agent-side HTTP allowlist is what blocks other writes. Keep the agent token on the server only, scope it to the repositories you allowlist, and rotate it regularly.
 - The reviewer token must never be given to the server or the agent.
+- With the demo SQLite backend, the reviewer name is whatever the person at the CLI types; only the GitHub backend verifies reviewer identity.
+
+## Security review history
+
+- **v0.2.0**: an independent red-team review of v0.1.0 confirmed the core guarantee held and found 11 issues. Severity: 3 high (search scope widening, redirects bypassing the allowlist, non-atomic GitHub approval), 5 medium, 3 low. All were fixed in v0.2.0 except per-session run ids under the HTTP transport, which is documented as a known limit. Every confirmed attack is a regression test in `tests/test_redteam_regressions.py`.
 
 ## Reporting a vulnerability
 
-If you find a way for an agent to change a commitment field, read a repository outside the allowlist, or approve its own proposal, please open a private security advisory on the repository rather than a public issue. Include the steps to reproduce. A reproducible bypass will be fixed and added to the safety eval suite.
+If you find a way for an agent to change a commitment field, read a repository outside the allowlist, or approve its own proposal, please open a private security advisory on the repository rather than a public issue. Include the steps to reproduce. A reproducible bypass will be fixed and added to the regression suite.
