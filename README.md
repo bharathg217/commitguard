@@ -38,7 +38,7 @@ commitguard seed            # creates commitguard.db with demo issues, including
 
 The package is `commitguard-mcp` on PyPI; the commands it installs are `commitguard-server` and `commitguard`. (The unrelated `commitguard` package on PyPI is a git-hooks tool.)
 
-Add it to Claude Desktop or Claude Code (`claude mcp add` or your client's MCP config):
+Add it to your AI tool. **Ready-made configs for Claude Code, Claude Desktop, VS Code (Copilot), Cursor, Windsurf, Zed, Cline and Continue, plus pipx, uvx and Docker installs, are in [docs/CLIENTS.md](docs/CLIENTS.md).** For example, Claude Desktop:
 
 ```json
 {
@@ -93,7 +93,8 @@ Every push and pull request runs the same gate a release does ([`ci.yml`](.githu
 
 | Area | What runs | Fails the build when |
 |---|---|---|
-| Correctness | Tests on Linux and macOS, Python 3.11 to 3.13; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
+| Correctness | Tests on Linux (Python 3.11 to 3.13), macOS and Windows (3.12) on every push, all nine combinations nightly; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
+| Client compatibility | The official MCP client SDK over stdio and HTTP; the MCP Inspector with strict tool-schema checks | a client can't connect, a schema isn't portable, or a write tool answers |
 | Fuzzing | Hypothesis generates thousands of hostile inputs per validator, and random sequences of agent calls | any input breaks a property, or any call sequence changes a commitment |
 | Performance | Benchmarks of the hot paths; an HTTP load test on the built container | a hot path is over its budget, p95 is over 250 ms, or any request errors |
 | Code security | Ruff with Bandit rules, mypy; CodeQL on Python and the workflows themselves | Ruff or mypy finds an issue (CodeQL findings land in the Security tab, and block merges once branch protection requires it) |

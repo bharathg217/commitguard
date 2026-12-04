@@ -30,7 +30,7 @@ def main() -> None:
     for name in ("approve", "reject", "reconcile"):
         s = sub.add_parser(name)
         s.add_argument("proposal_id")
-        s.add_argument("--reviewer", default=os.environ.get("USER", ""))
+        s.add_argument("--reviewer", default=os.environ.get("USER") or os.environ.get("USERNAME", ""))
         if name == "reject":
             s.add_argument("--reason", default="")
     args = p.parse_args()

@@ -199,7 +199,7 @@ def test_unknown_tools_and_bad_arguments_are_logged(tmp_path):
                        ("propose_update", {"issue_id": "ENG-101"})]:
         with pytest.raises(Exception):
             asyncio.run(srv.call_tool(name, args))
-    lines = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text().splitlines()]
+    lines = [json.loads(l) for l in (tmp_path / "log.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [l["tool"] for l in lines] == ["update_issue", "propose_update"]
     assert all(l["outcome"] == "rejected_before_tool" for l in lines)
 

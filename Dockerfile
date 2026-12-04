@@ -7,7 +7,7 @@
 #  - Runs as an unprivileged user with a read-only-friendly layout (only /data is writable).
 #  - CI resolves the base image to an exact digest and passes it as PYTHON_IMAGE=...@sha256:..., so every
 #    published image records exactly which base it was built on.
-ARG PYTHON_IMAGE=python:3.12-slim-bookworm
+ARG PYTHON_IMAGE=python:3.12-slim-trixie
 
 # checkov:skip=CKV_DOCKER_7: the tag comes from PYTHON_IMAGE, which CI sets to an exact @sha256 digest
 # hadolint ignore=DL3006
@@ -36,11 +36,14 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
+# Install the locked dependencies and the wheel, then remove pip itself: it isn't needed at runtime,
+# so it's one less thing to patch or abuse inside the container.
 COPY --from=build /src/requirements.lock /tmp/requirements.lock
 COPY --from=build /dist/ /tmp/dist/
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
     && pip install --no-cache-dir --no-deps /tmp/dist/*.whl \
-    && rm -rf /tmp/dist /tmp/requirements.lock
+    && rm -rf /tmp/dist /tmp/requirements.lock \
+    && python -m pip uninstall -y pip
 
 USER 10001
 WORKDIR /data

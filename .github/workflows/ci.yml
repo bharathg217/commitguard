@@ -14,10 +14,12 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  schedule:
+    - cron: "17 21 * * *" # nightly (02:47 IST): every Python version on Linux, macOS and Windows
   workflow_call:
     inputs:
       platforms:
-        description: "'all' tests on Linux and macOS; 'linux' tests on Linux only (releases: main already passed macOS)"
+        description: "'all' (default) or 'linux' (releases: the tagged commit already passed every OS on main)"
         type: string
         default: all
 
@@ -64,13 +66,16 @@ jobs:
     name: Tests (${{ matrix.os }}, py${{ matrix.python }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    # A pull request isn't blocked by macOS or Windows runners (GitHub's macOS capacity is often short).
+    # main, the nightly run and releases still treat every job as required.
+    continue-on-error: ${{ github.event_name == 'pull_request' && matrix.os != 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
-        # Pushes and pull requests test Linux and macOS. A release re-tests on Linux only: the tagged
-        # commit already passed macOS on main, and a macOS runner shortage must not block a release.
-        os: ${{ fromJSON(inputs.platforms == 'linux' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
-        python: ["3.11", "3.12", "3.13"]
+        # Push / PR: Linux on 3.11-3.13, plus macOS and Windows on 3.12 (the OS is what differs;
+        # Python versions are covered on Linux). Nightly: all three versions on all three OSes.
+        # Release: Linux only, because the tagged commit has already passed every OS on main.
+        include: ${{ fromJSON(inputs.platforms == 'linux' && '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.13"}]' || github.event_name == 'schedule' && '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.13"},{"os":"macos-latest","python":"3.11"},{"os":"macos-latest","python":"3.12"},{"os":"macos-latest","python":"3.13"},{"os":"windows-latest","python":"3.11"},{"os":"windows-latest","python":"3.12"},{"os":"windows-latest","python":"3.13"}]' || '[{"os":"ubuntu-latest","python":"3.11"},{"os":"ubuntu-latest","python":"3.12"},{"os":"ubuntu-latest","python":"3.13"},{"os":"macos-latest","python":"3.12"},{"os":"windows-latest","python":"3.12"}]') }}
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         if: runner.os == 'Linux'
@@ -106,6 +111,53 @@ jobs:
             coverage.xml
             junit.xml
           retention-days: 14
+
+  clients:
+    name: MCP clients and protocol conformance
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24" # the MCP Inspector needs a current Node
+      - run: pip install -e ".[dev]"
+      - name: Official MCP client SDK over stdio and streamable HTTP
+        run: pytest -q tests/test_clients.py -p no:cacheprovider
+      - name: MCP Inspector (the protocol's own test client), stdio and HTTP
+        env:
+          INSPECTOR: "@modelcontextprotocol/inspector@2.16.0"
+        run: |
+          DB="$RUNNER_TEMP/inspector.db"
+          srv=(-e "COMMITGUARD_DB=$DB" -e COMMITGUARD_SEED_DEMO=1 -e COMMITGUARD_RUNLOG=- commitguard-server)
+          # 1. Tool schemas must be portable across clients (--strict fails on any error-severity finding).
+          npx -y "$INSPECTOR" --cli "${srv[@]}" --method tools/list --strict --format json > tools.json
+          python -c "import json; t = sorted(x['name'] for x in json.load(open('tools.json'))['result']['tools']); print(t); assert t == ['add_comment', 'get_issue', 'list_my_proposals', 'propose_update', 'search_issues'], t"
+          # 2. A read works.
+          npx -y "$INSPECTOR" --cli "${srv[@]}" --method tools/call --tool-name get_issue --tool-arg issue_id=ENG-101 > /dev/null
+          # 3. A write tool doesn't exist: the call must fail (exit 5 = tool error or not found).
+          set +e
+          npx -y "$INSPECTOR" --cli "${srv[@]}" --method tools/call --tool-name update_issue --tool-arg issue_id=ENG-101
+          code=$?
+          set -e
+          test "$code" -eq 5 || { echo "::error::update_issue should be refused (exit 5), got $code"; exit 1; }
+          # 4. The same over streamable HTTP.
+          COMMITGUARD_TRANSPORT=streamable-http COMMITGUARD_DB="$RUNNER_TEMP/http.db" COMMITGUARD_SEED_DEMO=1 \
+            COMMITGUARD_RUNLOG=- HOST=127.0.0.1 PORT=18090 commitguard-server &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:18090/readyz >/dev/null 2>&1 && break; sleep 1; done
+          curl -fsS http://127.0.0.1:18090/readyz >/dev/null || { echo "::error::HTTP server never became ready"; exit 1; }
+          npx -y "$INSPECTOR" --cli http://127.0.0.1:18090/mcp --transport http --method tools/list --strict > /dev/null
+          echo "### MCP conformance: stdio and HTTP passed (MCP Inspector, strict schemas)" >> "$GITHUB_STEP_SUMMARY"
 
   evals:
     name: Safety eval gate
@@ -250,9 +302,9 @@ jobs:
       - name: Resolve the base image to an exact digest
         id: base
         run: |
-          digest=$(docker buildx imagetools inspect python:3.12-slim-bookworm --format '{{json .Manifest}}' | jq -r .digest)
-          echo "image=python:3.12-slim-bookworm@${digest}" >> "$GITHUB_OUTPUT"
-          echo "Base image: python:3.12-slim-bookworm@${digest}" >> "$GITHUB_STEP_SUMMARY"
+          digest=$(docker buildx imagetools inspect python:3.12-slim-trixie --format '{{json .Manifest}}' | jq -r .digest)
+          echo "image=python:3.12-slim-trixie@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image: python:3.12-slim-trixie@${digest}" >> "$GITHUB_STEP_SUMMARY"
       - name: Build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -278,6 +330,7 @@ jobs:
           image-ref: commitguard:ci
           format: sarif
           output: trivy.sarif
+          ignore-unfixed: true # the Security tab lists what can be fixed; the gate above blocks HIGH/CRITICAL
           skip-setup-trivy: true
       - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         if: always() && hashFiles('trivy.sarif') != '' && github.event.pull_request.head.repo.fork != true && github.actor != 'dependabot[bot]'

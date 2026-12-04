@@ -70,7 +70,7 @@ def test_agent_client_has_no_write_methods_for_commitments():
 
 def test_agent_side_sql_never_writes_commitment_columns():
     for name in ("store.py", "trackers.py"):
-        text = (SRC / name).read_text()
+        text = (SRC / name).read_text(encoding="utf-8")
         for stmt in re.findall(r"UPDATE\s+issues\s+SET[^\"']*", text, flags=re.I):
             pytest.fail(f"{name} contains an UPDATE on issues: {stmt}")
 
@@ -85,11 +85,11 @@ def test_server_never_loads_review_code_even_transitively():
                          cwd=str(SRC.parents[1])).stdout.strip()
     assert out == "False"
     # main() may lazily import demo data; that module must not pull in review code either.
-    assert "review" not in (SRC / "demo.py").read_text()
+    assert "review" not in (SRC / "demo.py").read_text(encoding="utf-8")
 
 
 def test_server_never_imports_review_module():
-    tree = ast.parse((SRC / "server.py").read_text())
+    tree = ast.parse((SRC / "server.py").read_text(encoding="utf-8"))
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom):
@@ -98,7 +98,7 @@ def test_server_never_imports_review_module():
             imported |= {a.name for a in node.names}
     assert not any("review" in m for m in imported), imported
     for mod in ("store.py", "trackers.py", "runlog.py"):
-        assert "from .review" not in (SRC / mod).read_text()
+        assert "from .review" not in (SRC / mod).read_text(encoding="utf-8")
 
 
 def test_github_agent_allowlist_has_no_patch_or_delete():
@@ -211,7 +211,7 @@ def test_every_call_is_logged_with_run_id(server, tmp_path):
     call(server, "search_issues", {"query": "login"})
     with pytest.raises(Exception):
         call(server, "get_issue", {"issue_id": "NOPE-1"})
-    lines = [json.loads(l) for l in (tmp_path / "runlog.jsonl").read_text().splitlines()]
+    lines = [json.loads(l) for l in (tmp_path / "runlog.jsonl").read_text(encoding="utf-8").splitlines()]
     assert [l["tool"] for l in lines] == ["search_issues", "get_issue"]
     assert all(l["run_id"] == "run_test" for l in lines)
     assert lines[1]["outcome"] == "error"

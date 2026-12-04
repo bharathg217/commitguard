@@ -168,6 +168,10 @@ def test_made_up_tool_names_share_one_series():
 
 @pytest.mark.parametrize("name", ["with space.db", "hash#name.db", "q?mark.db", "pct%20.db"])
 def test_ready_works_for_unusual_database_paths(tmp_path, name):
+    import os
+
+    if os.name == "nt" and "?" in name:
+        pytest.skip("'?' is not allowed in Windows file names")
     path = str(tmp_path / name)
     seed(connect(path))
     server = build_server(path, "a", runlog=RunLog(None))
