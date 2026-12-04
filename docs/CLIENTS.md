@@ -1,6 +1,6 @@
 # Use CommitGuard with your AI tool
 
-CommitGuard is a standard MCP server, so it works with any MCP client. Every client starts it one of two ways: it runs a command and talks over **stdio** (most editors), or it connects to a URL over **streamable HTTP** (a shared or hosted server). Both are tested on every change. The tests use the official MCP client SDK and the MCP Inspector, on Linux, macOS and Windows.
+CommitGuard is a standard MCP server, so it works with any MCP client. Every client starts it one of two ways: it runs a command and talks over **stdio** (most editors), or it connects to a URL over **streamable HTTP** (a shared or hosted server). Both are tested on every change on Linux and Windows, and every night on macOS too. The tests use the official MCP client SDK and the MCP Inspector.
 
 ## 1. Install
 
@@ -201,8 +201,8 @@ HTTP: `docker run -p 127.0.0.1:8080:8080 -v commitguard-data:/data ghcr.io/bhara
 
 | Check | Linux | macOS | Windows |
 |---|---|---|---|
-| Full test suite (unit, fuzzing, regressions) | Python 3.11, 3.12, 3.13 on every push | 3.12 on every push; all three nightly | 3.12 on every push; all three nightly |
-| Official MCP client SDK, stdio and HTTP | Every push | Every push | Every push |
+| Full test suite (unit, fuzzing, regressions) | Python 3.11, 3.12, 3.13 on every push | 3.11, 3.12, 3.13 nightly and on manual runs | 3.12 on every push; all three nightly |
+| Official MCP client SDK, stdio and HTTP | Every push | Nightly | Every push |
 | MCP Inspector: strict tool-schema check, calls, refused writes, stdio and HTTP | Every push | | |
 | Container (read-only, non-root, load test) | Every push | | |
 

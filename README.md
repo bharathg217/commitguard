@@ -93,7 +93,7 @@ Every push and pull request runs the same gate a release does ([`ci.yml`](.githu
 
 | Area | What runs | Fails the build when |
 |---|---|---|
-| Correctness | Tests on Linux (Python 3.11 to 3.13), macOS and Windows (3.12) on every push, all nine combinations nightly; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
+| Correctness | Tests on Linux (Python 3.11 to 3.13) and Windows (3.12) on every push, all nine combinations including macOS nightly; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
 | Client compatibility | The official MCP client SDK over stdio and HTTP; the MCP Inspector with strict tool-schema checks | a client can't connect, a schema isn't portable, or a write tool answers |
 | Fuzzing | Hypothesis generates thousands of hostile inputs per validator, and random sequences of agent calls | any input breaks a property, or any call sequence changes a commitment |
 | Performance | Benchmarks of the hot paths; an HTTP load test on the built container | a hot path is over its budget, p95 is over 250 ms, or any request errors |

@@ -4,10 +4,10 @@
 
 1. Bump the version in `pyproject.toml` and `src/commitguard/__init__.py` (they must match; the release checks).
 2. If dependencies changed: `make lock` and commit `requirements.lock`.
-3. `make check` locally, then commit (signed) and push to `main`. Wait for `ci` to go green.
-4. Tag and push: `git tag -s v0.3.0 -m "v0.3.0" && git push origin v0.3.0`.
+3. `make check` locally, then commit (signed) and push to `main`. Wait for `ci` to go green (Linux and Windows). For macOS, either wait for the nightly run or start `ci` by hand (Actions → ci → Run workflow), which runs every OS.
+4. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
 5. The `release` workflow then:
-   - runs the CI gate again on the tagged commit, on Linux (the commit already passed Linux, macOS and Windows on `main`, so a runner shortage on one OS can't block a release);
+   - runs the CI gate again on the tagged commit, on Linux (the commit already passed Linux and Windows on `main`, and macOS nightly or on a manual run, so a runner shortage on one OS can't block a release);
    - builds the wheel and sdist once, writes `SHA256SUMS` and a CycloneDX SBOM, and signs SLSA build provenance;
    - builds `linux/amd64` and `linux/arm64` images on a base pinned by digest, pushes them to `ghcr.io/bharathg217/commitguard`, scans them with Trivy, signs them with cosign (keyless) and attests their provenance;
    - publishes to PyPI through trusted publishing (the `pypi` environment; no token stored anywhere);
