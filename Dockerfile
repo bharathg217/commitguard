@@ -31,7 +31,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
-RUN useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
+# Apply Debian security fixes released since the base image was built (Trivy gates on these).
+RUN apt-get update \
+    && apt-get upgrade -y --no-install-recommends \
+    && apt-get clean && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
 COPY --from=build /src/requirements.lock /tmp/requirements.lock
 COPY --from=build /dist/ /tmp/dist/
 RUN pip install --no-cache-dir --require-hashes --no-deps -r /tmp/requirements.lock \
