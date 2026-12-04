@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import contextvars
 import os
+import threading
 import uuid
+from collections.abc import Iterator
 from contextlib import contextmanager
-from typing import Any, Iterator
+from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
+from . import __version__
+from .metrics import METRICS
 from .runlog import RunLog, default_log
 from .store import AgentClient, connect, now
 from .trackers import AgentTracker, GitHubAgentTracker, SqliteAgentTracker
@@ -46,9 +50,13 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
     client = AgentClient(conn, tracker or agent_tracker_from_env(conn), agent_id)
     log = runlog or default_log()
     session_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
-    mcp = MCPServer(name="commitguard", instructions=INSTRUCTIONS, version="0.2.0")
+    mcp = MCPServer(name="commitguard", instructions=INSTRUCTIONS, version=__version__)
 
     reached_tool: contextvars.ContextVar[dict] = contextvars.ContextVar("reached_tool")
+    # The MCP SDK runs tool functions in worker threads, and HTTP clients call concurrently.
+    # A sqlite3 connection is not safe for concurrent use (found by scripts/loadtest.py: wrong
+    # "not found" answers and InterfaceErrors), so calls on this server's connection are serialized.
+    db_lock = threading.Lock()
 
     @contextmanager
     def logged(tool: str, args: dict[str, Any]) -> Iterator[None]:
@@ -57,7 +65,7 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
         if marker is not None:
             marker["reached"] = True  # shared object: visible even from the worker thread
         try:
-            with log.call(session_run_id, agent_id, tool, args):
+            with log.call(session_run_id, agent_id, tool, args), db_lock:
                 yield
         except (LookupError, ValueError, PermissionError, TypeError) as exc:
             raise ToolError(str(exc)) from None
@@ -146,6 +154,63 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
     return mcp
 
 
+DEFAULT_ALLOWED_HOSTS = "localhost,localhost:*,127.0.0.1,127.0.0.1:*"
+MAX_BODY_BYTES = 256 * 1024
+_HEADERS = [(b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff")]
+
+
+def http_app(server: MCPServer, db_path: str, allowed_hosts: list[str] | None = None,
+             metrics: bool = True):
+    """The MCP endpoint at /mcp plus operational endpoints for load balancers and monitoring.
+
+    /healthz  liveness: the process is serving requests.
+    /readyz   readiness: the issue database answers a query.
+    /metrics  Prometheus text format (see commitguard.metrics). Off with metrics=False.
+
+    Host headers are checked (DNS-rebinding protection) and request bodies are capped.
+    """
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    hosts = allowed_hosts or DEFAULT_ALLOWED_HOSTS.split(",")
+    mcp_app = server.streamable_http_app(
+        json_response=True, max_request_body_size=MAX_BODY_BYTES,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=True,
+                                                     allowed_hosts=hosts, allowed_origins=[]))
+
+    def ready() -> bool:
+        try:
+            uri = Path(db_path).resolve().as_uri() + "?mode=ro"  # percent-encodes '#', '?', spaces
+            with closing(sqlite3.connect(uri, uri=True, timeout=1)) as c:
+                c.execute("SELECT 1 FROM issues LIMIT 1").fetchall()
+            return True
+        except sqlite3.Error:
+            return False
+
+    async def respond(send, status: int, body: bytes, ctype: bytes = b"text/plain; charset=utf-8"):
+        await send({"type": "http.response.start", "status": status,
+                    "headers": [(b"content-type", ctype), (b"content-length", str(len(body)).encode())] + _HEADERS})
+        await send({"type": "http.response.body", "body": body})
+
+    async def app(scope, receive, send):
+        if scope["type"] == "http" and scope.get("method") in ("GET", "HEAD"):
+            path = scope.get("path")
+            if path == "/healthz":
+                return await respond(send, 200, b"ok\n")
+            if path == "/readyz":
+                ok = ready()
+                return await respond(send, 200 if ok else 503, b"ready\n" if ok else b"database unavailable\n")
+            if path == "/metrics" and metrics:
+                return await respond(send, 200, METRICS.render(__version__).encode(),
+                                     b"text/plain; version=0.0.4; charset=utf-8")
+        await mcp_app(scope, receive, send)
+
+    return app
+
+
 def main() -> None:
     db = os.environ.get("COMMITGUARD_DB", "commitguard.db")
     agent_id = os.environ.get("COMMITGUARD_AGENT_ID", "default-agent")
@@ -157,7 +222,14 @@ def main() -> None:
             seed(conn)
     server = build_server(db, agent_id)
     if transport == "streamable-http":
-        server.run("streamable-http", host="0.0.0.0", port=int(os.environ.get("PORT", "8080")))
+        import uvicorn
+
+        hosts = [h.strip() for h in os.environ.get("COMMITGUARD_ALLOWED_HOSTS", DEFAULT_ALLOWED_HOSTS).split(",")
+                 if h.strip()]
+        app = http_app(server, db, hosts, metrics=os.environ.get("COMMITGUARD_METRICS", "1") != "0")
+        uvicorn.run(app, host=os.environ.get("HOST", "0.0.0.0"),  # noqa: S104 - containers listen on all interfaces
+                    port=int(os.environ.get("PORT", "8080")), access_log=False, proxy_headers=True,
+                    timeout_graceful_shutdown=10)
     else:
         server.run("stdio")
 

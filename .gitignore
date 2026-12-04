@@ -9,3 +9,14 @@ evals/report.json
 .env
 .pytest_cache/
 dist/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.benchmarks/
+.coverage
+coverage.xml
+junit.xml
+benchmark.json
+loadtest-report.*
+smoke-container.log
+trivy.sarif

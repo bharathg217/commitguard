@@ -1,0 +1,7 @@
+# Checkov policy scan settings. Exceptions live next to the code they excuse
+# (checkov:skip=<ID>: <reason>) so every one is reviewed with that code.
+compact: true
+quiet: true
+soft-fail: false
+skip-path:
+  - tests

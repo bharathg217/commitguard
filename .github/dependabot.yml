@@ -1,0 +1,22 @@
+# Weekly dependency updates. Each update PR runs the full CI gate, dependency review and CodeQL,
+# so an update only lands once tests, evals, scans and the container smoke test pass.
+# Dependabot does not regenerate the hash-locked requirements.lock: CI fails when the lock and
+# pyproject.toml disagree, and `make lock` fixes it on the update branch.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups:
+      actions: { patterns: ["*"] }
+    commit-message: { prefix: "ci" }
+  - package-ecosystem: pip
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    groups:
+      python: { patterns: ["*"] }
+    commit-message: { prefix: "deps" }
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly, day: monday }
+    commit-message: { prefix: "image" }

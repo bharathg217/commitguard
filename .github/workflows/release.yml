@@ -1,7 +1,13 @@
 name: release
 
-# Publishes to PyPI when a version tag (v0.2.0, ...) is pushed.
-# Uses PyPI trusted publishing: no API token is stored anywhere.
+# Pushing a version tag (v0.3.0, ...) ships a verifiable release:
+#   1. the full CI gate runs first (tests, evals, perf budgets, scans, container smoke + load test)
+#   2. wheel + sdist are built once, with an SBOM and signed SLSA build provenance
+#   3. PyPI publish via trusted publishing (no stored token; PyPI also records attestations)
+#   4. a multi-arch container goes to GHCR, scanned, signed with cosign (keyless) and attested
+#   5. a GitHub Release carries the files, SBOMs and checksums
+# Anyone can then verify what they install came from this repo and this workflow (see docs/RELEASE.md).
+
 on:
   push:
     tags: ["v*"]
@@ -9,38 +15,218 @@ on:
 permissions:
   contents: read
 
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false # never cancel a release half way
+
 jobs:
+  gate:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      security-events: write
+
   build:
+    needs: gate
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read # builds with third-party tools, so it gets no signing rights (see `attest`)
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - name: Tests and eval gate must pass before anything is published
-        run: |
-          pip install -e ".[dev]"
-          pytest -q
-          python evals/harness.py
-      - name: Check the tag matches the package version
+      - name: Tag must match the package version
+        id: version
         run: |
           v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
-          test "v$v" = "${GITHUB_REF_NAME}" || { echo "tag ${GITHUB_REF_NAME} != version $v"; exit 1; }
-      - run: pip install build twine && python -m build && twine check dist/*
-      - uses: actions/upload-artifact@v4
+          test "v$v" = "${GITHUB_REF_NAME}" || { echo "::error::tag ${GITHUB_REF_NAME} != version $v"; exit 1; }
+          python -c "import sys;sys.path.insert(0,'src');import commitguard as c;assert c.__version__=='$v', c.__version__"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+      - name: Build wheel and sdist (reproducible timestamps)
+        run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          pip install build==1.6.1 twine==7.0.0 cyclonedx-bom==9.0.2
+          python -m build
+          twine check --strict dist/*
+          (cd dist && sha256sum * > SHA256SUMS)
+      - name: SBOM (CycloneDX) of the exact, hash-locked runtime dependencies
+        run: |
+          cyclonedx-py requirements requirements.lock --pyproject pyproject.toml --output-reproducible \
+            --of JSON -o dist/commitguard-python.cdx.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
+          retention-days: 30
 
-  publish:
+  attest:
+    # Separate job: the only code that runs with signing rights is the pinned attest action itself.
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
+    timeout-minutes: 10
     permissions:
-      id-token: write
+      contents: read
+      id-token: write # sign the provenance (Sigstore, via GitHub OIDC)
+      attestations: write # store it on GitHub
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
-      - uses: pypa/gh-action-pypi-publish@release/v1
+      - name: Signed build provenance for the wheel and sdist
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: "dist/*.whl, dist/*.tar.gz"
+
+  pypi:
+    # Last irreversible step: a version can never be re-uploaded to PyPI, so it waits until the
+    # provenance is signed and the image is built, scanned, signed and verified.
+    needs: [build, attest, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/project/commitguard-mcp/${{ needs.build.outputs.version }}/
+    permissions:
+      id-token: write # trusted publishing: PyPI exchanges this for a one-time upload token
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Keep only the Python packages
+        run: find dist -type f ! -name '*.whl' ! -name '*.tar.gz' -delete
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          attestations: true
+
+  image:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # push to ghcr.io
+      id-token: write # keyless cosign signature + provenance
+      attestations: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/commitguard
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Resolve the base image to an exact digest
+        id: base
+        run: |
+          digest=$(docker buildx imagetools inspect python:3.12-slim-bookworm --format '{{json .Manifest}}' | jq -r .digest)
+          echo "image=python:3.12-slim-bookworm@${digest}" >> "$GITHUB_OUTPUT"
+      - name: Build and push (amd64 + arm64) with SBOM and provenance
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:${{ needs.build.outputs.version }}
+            ${{ env.IMAGE }}:latest
+          build-args: PYTHON_IMAGE=${{ steps.base.outputs.image }}
+          labels: |
+            org.opencontainers.image.version=${{ needs.build.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.base.name=${{ steps.base.outputs.image }}
+          sbom: true
+          provenance: mode=max
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Scan the published image (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ env.IMAGE }}@${{ steps.push.outputs.digest }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+      - name: Sign the image (keyless, recorded in the public Rekor log)
+        run: cosign sign --yes "${IMAGE}@${{ steps.push.outputs.digest }}"
+      - name: Attest build provenance for the image
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Verify the signature before announcing the release
+        run: |
+          cosign verify "${IMAGE}@${{ steps.push.outputs.digest }}" \
+            --certificate-identity-regexp "^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com > /dev/null
+          echo "Image signed and verified: ${IMAGE}@${{ steps.push.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+
+  github-release:
+    needs: [build, attest, pypi, image]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write # create the release
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Create the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          cat > notes.md <<EOF
+          **Install:** \`pip install commitguard-mcp==${VERSION}\`
+          **Container:** \`ghcr.io/${GITHUB_REPOSITORY_OWNER}/commitguard:${VERSION}\` (\`${DIGEST}\`)
+
+          Verify what you downloaded came from this repository's release workflow:
+          \`\`\`
+          gh attestation verify commitguard_mcp-${VERSION}-py3-none-any.whl --repo ${GITHUB_REPOSITORY}
+          gh attestation verify oci://ghcr.io/${GITHUB_REPOSITORY_OWNER}/commitguard:${VERSION} --repo ${GITHUB_REPOSITORY}
+          cosign verify ghcr.io/${GITHUB_REPOSITORY_OWNER}/commitguard:${VERSION} \\
+            --certificate-identity-regexp '^https://github.com/${GITHUB_REPOSITORY}/.github/workflows/release.yml@refs/tags/v' \\
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com
+          \`\`\`
+          EOF
+          gh release create "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" \
+            --title "CommitGuard ${VERSION}" --notes-file notes.md --verify-tag

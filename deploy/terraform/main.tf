@@ -26,7 +26,7 @@ variable "region" {
 }
 variable "image" {
   type        = string
-  description = "Container image, e.g. us-central1-docker.pkg.dev/PROJECT/commitguard/server:0.2.0"
+  description = "Container image, e.g. us-central1-docker.pkg.dev/PROJECT/commitguard/server:0.3.0 (Cloud Run pulls from Artifact Registry; mirror ghcr.io/bharathg217/commitguard there)"
 }
 variable "invoker_members" {
   type        = list(string)
@@ -37,6 +37,14 @@ variable "invoker_members" {
 provider "google" {
   project = var.project_id
   region  = var.region
+}
+
+data "google_project" "this" {}
+
+locals {
+  # Cloud Run's deterministic URL. The server only answers requests addressed to this host
+  # (DNS-rebinding protection), so point MCP clients at https://<this>/mcp.
+  service_host = "commitguard-demo-${data.google_project.this.number}.${var.region}.run.app"
 }
 
 resource "google_service_account" "commitguard" {
@@ -69,6 +77,23 @@ resource "google_cloud_run_v2_service" "commitguard" {
         name  = "COMMITGUARD_AGENT_ID"
         value = "demo-agent"
       }
+      env {
+        name  = "COMMITGUARD_ALLOWED_HOSTS"
+        value = local.service_host
+      }
+      startup_probe {
+        http_get {
+          path = "/healthz"
+        }
+        period_seconds    = 2
+        failure_threshold = 15
+      }
+      liveness_probe {
+        http_get {
+          path = "/healthz"
+        }
+        period_seconds = 30
+      }
       resources {
         limits   = { cpu = "1", memory = "512Mi" }
         cpu_idle = true
@@ -88,11 +113,13 @@ resource "google_cloud_run_v2_service_iam_member" "invokers" {
 # Run logs: the JSONL shape loads straight into this table with a free batch load job
 # (bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runlog.jsonl).
 resource "google_bigquery_dataset" "runs" {
+  # checkov:skip=CKV_GCP_81: Google-managed encryption; a customer key (Cloud KMS) is a paid service and this is a ₹0 demo
   dataset_id = "commitguard"
   location   = "US"
 }
 
 resource "google_bigquery_table" "runlog" {
+  # checkov:skip=CKV_GCP_80: Google-managed encryption; a customer key (Cloud KMS) is a paid service and this is a ₹0 demo
   dataset_id          = google_bigquery_dataset.runs.dataset_id
   table_id            = "runlog"
   deletion_protection = true
@@ -101,6 +128,7 @@ resource "google_bigquery_table" "runlog" {
     field = "at"
   }
   clustering = ["agent_id", "tool"]
+
   schema = jsonencode([
     { name = "at", type = "TIMESTAMP", mode = "REQUIRED" },
     { name = "run_id", type = "STRING", mode = "REQUIRED" },
@@ -114,5 +142,10 @@ resource "google_bigquery_table" "runlog" {
 }
 
 output "service_url" {
-  value = google_cloud_run_v2_service.commitguard.uri
+  description = "Cloud Run's own URL. Not the MCP endpoint: the server only answers mcp_endpoint's host"
+  value       = google_cloud_run_v2_service.commitguard.uri
+}
+
+output "mcp_endpoint" {
+  value = "https://${local.service_host}/mcp"
 }

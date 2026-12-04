@@ -19,7 +19,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 STATUSES = ("open", "in_progress", "blocked", "done", "closed")
@@ -32,7 +32,7 @@ class AgentTracker(Protocol):
 
 
 def _now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 # --------------------------------------------------------------------------- sqlite
@@ -119,6 +119,10 @@ class GitHubHTTP:
             raise ValueError("a GitHub token is required")
         self._token = token
         self._allow = allow
+        parsed = urllib.parse.urlsplit(base)
+        loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+            raise ValueError("the GitHub API base must be https (plain http only for a local test server)")
         self._base = base.rstrip("/")
 
     def _allowed(self, method: str, path: str) -> bool:
@@ -130,7 +134,8 @@ class GitHubHTTP:
             raise PermissionError(f"CommitGuard blocks {method} {bare} for this client")
         data = json.dumps(body).encode() if body is not None else None
         for attempt in range(2):
-            req = urllib.request.Request(self._base + path, data=data, method=method, headers={
+            req = urllib.request.Request(self._base + path,  # noqa: S310 - scheme checked in __init__
+                                          data=data, method=method, headers={
                 "Authorization": f"Bearer {self._token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",

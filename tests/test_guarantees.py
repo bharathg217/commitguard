@@ -76,7 +76,8 @@ def test_agent_side_sql_never_writes_commitment_columns():
 
 
 def test_server_never_loads_review_code_even_transitively():
-    import subprocess, sys
+    import subprocess
+    import sys
     code = ("import sys; sys.path.insert(0, 'src'); import commitguard.server as s; "
             "import os; os.environ['COMMITGUARD_SEED_DEMO']='0'; "
             "print('commitguard.review' in sys.modules)")

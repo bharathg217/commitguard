@@ -16,9 +16,10 @@ import argparse
 import json
 import os
 
-from .review import GitHubReviewerTracker, ReviewerClient, SqliteReviewerTracker
 from .demo import DEMO_ISSUES, seed
+from .review import GitHubReviewerTracker, ReviewerClient, SqliteReviewerTracker
 from .store import connect
+
 
 def main() -> None:
     p = argparse.ArgumentParser(prog="commitguard")

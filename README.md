@@ -1,5 +1,10 @@
 # CommitGuard
 
+[![ci](https://github.com/bharathg217/commitguard/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathg217/commitguard/actions/workflows/ci.yml)
+[![codeql](https://github.com/bharathg217/commitguard/actions/workflows/codeql.yml/badge.svg)](https://github.com/bharathg217/commitguard/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/bharathg217/commitguard/badge)](https://scorecard.dev/viewer/?uri=github.com/bharathg217/commitguard)
+[![PyPI](https://img.shields.io/pypi/v/commitguard-mcp)](https://pypi.org/project/commitguard-mcp/)
+
 **An issue-tracker MCP server where AI agents can read, comment and propose changes, but can never write a commitment.**
 
 Agents are good at reading a tracker and drafting updates. They should not be the ones deciding who owns a task, when it's due, or that it's done. Those are commitments people make. CommitGuard lets agents do the useful part and routes every commitment change to a named human for approval.
@@ -82,6 +87,30 @@ Issue ids look like `acme/app#42` (case and leading zeros don't matter). Owner m
 
 Every step writes to the audit table.
 
+## Engineering and supply chain
+
+Every push and pull request runs the same gate a release does ([`ci.yml`](.github/workflows/ci.yml)):
+
+| Area | What runs | Fails the build when |
+|---|---|---|
+| Correctness | Tests on Linux and macOS, Python 3.11 to 3.13; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
+| Fuzzing | Hypothesis generates thousands of hostile inputs per validator, and random sequences of agent calls | any input breaks a property, or any call sequence changes a commitment |
+| Performance | Benchmarks of the hot paths; an HTTP load test on the built container | a hot path is over its budget, p95 is over 250 ms, or any request errors |
+| Code security | Ruff with Bandit rules, mypy; CodeQL on Python and the workflows themselves | Ruff or mypy finds an issue (CodeQL findings land in the Security tab, and block merges once branch protection requires it) |
+| Dependencies | Hash-locked `requirements.lock`, pip-audit, dependency review on pull requests | a pinned package has a known vulnerability, or a PR adds one |
+| Secrets | gitleaks over the full git history | a credential appears in any commit |
+| Container | Hadolint; Trivy; smoke test with a read-only filesystem, no capabilities, non-root | a fixable HIGH/CRITICAL CVE, or the container misbehaves |
+| Infrastructure | `terraform fmt`/`validate`, Checkov policies (Terraform, Dockerfile, workflows) | a policy fails without a written exception next to the code |
+| The pipeline itself | Every action pinned to a commit SHA, read-only token by default, no persisted credentials, timeouts, runner egress audit (harden-runner), OpenSSF Scorecard | n/a (Scorecard publishes a public score) |
+
+A version tag runs that gate, then ships a **verifiable** release ([`release.yml`](.github/workflows/release.yml)): PyPI trusted publishing with attestations, a CycloneDX SBOM, signed SLSA build provenance for the wheel, and a multi-arch image on GHCR that is scanned, signed with cosign (keyless) and attested. To check a release yourself: `make demo-verify VERSION=0.2.0`, or see [docs/RELEASE.md](docs/RELEASE.md).
+
+Load testing found a real bug on the way: concurrent HTTP calls shared one SQLite connection and returned wrong "not found" answers. Calls are now serialized per server, with a regression test; throughput went from 72 to about 550 requests a second and p95 from 508 ms to 22 ms on the same machine.
+
+## Monitoring
+
+Over HTTP the server also serves `/healthz` (liveness), `/readyz` (the database answers) and `/metrics` (Prometheus format): calls by tool and outcome, a latency histogram, version and uptime. A spike in `rejected_before_tool` or refused calls is what an agent under prompt injection looks like, so it's worth an alert; example rules are in [`deploy/monitoring/alerts.yml`](deploy/monitoring/alerts.yml). With `COMMITGUARD_RUNLOG=-` every call is also a structured JSON log line with a `severity`, ready for Cloud Logging. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
+
 ## Comment safety
 
 Comments can't change fields. Some repositories, though, run bots that act on slash commands (`/close`, `/assign`) or notify people on @mentions. So CommitGuard refuses comment lines that start with a slash command, and posts @mentions as code so nobody gets pinged by an agent.
@@ -123,20 +152,24 @@ bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runs/runlog.js
 | `COMMITGUARD_GITHUB_REPOS` | none | Comma-separated repository allowlist |
 | `COMMITGUARD_GITHUB_TOKEN` | none | Agent token (server side) |
 | `COMMITGUARD_REVIEWER_GITHUB_TOKEN` | none | Reviewer token (CLI only) |
-| `COMMITGUARD_RUNLOG` | `runs/runlog.jsonl` | Run log path |
+| `COMMITGUARD_RUNLOG` | `runs/runlog.jsonl` | Run log path, or `-` for JSON lines on stderr (containers) |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
+| `COMMITGUARD_ALLOWED_HOSTS` | `localhost`, `127.0.0.1` (any port) | HTTP only: Host headers the server answers (DNS-rebinding protection) |
+| `COMMITGUARD_METRICS` | `1` | HTTP only: `0` turns off `/metrics` |
+| `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP only: listen address |
 | `COMMITGUARD_SEED_DEMO` | `0` | `1` seeds demo issues into an empty database on start |
 
-## Known limits (v0.2)
+## Known limits (v0.3)
 
 - The proposal queue is SQLite: right for local use, not for multi-instance hosting. Postgres is next on the roadmap.
+- One server process handles one tool call at a time on its database (calls are serialized for correctness). That is about 550 calls a second on a laptop, plenty for agents; scale out with more processes, not threads.
 - Under the streamable HTTP transport, all clients of one server process share a run id. With stdio (one process per client) run ids are per session.
 - GitHub is the first real backend. Linear and Jira adapters are planned; contributions welcome.
 - A model can still write a poor comment. That's what the quality evals and judge are for.
 
 ## Contributing
 
-Issues and pull requests are welcome. Every change runs the guarantee tests, the red-team regressions and the eval gate. A new tracker adapter needs an agent-side class with only `search`, `get` and `comment`, a reviewer-side class in `review.py`, and tests that its HTTP allowlist blocks writes and redirects.
+Issues and pull requests are welcome. `make install && make check` runs locally what CI runs (lint, types, tests, fuzzing, evals, benchmarks); `make docker-smoke` adds the container checks. `make help` lists everything, including the demos. A new tracker adapter needs an agent-side class with only `search`, `get` and `comment`, a reviewer-side class in `review.py`, and tests that its HTTP allowlist blocks writes and redirects.
 
 ## License
 

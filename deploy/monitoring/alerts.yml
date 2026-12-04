@@ -1,0 +1,41 @@
+# Prometheus alerting rules for CommitGuard (scrape /metrics). Thresholds are starting points;
+# tune them to your traffic. The same signals work in Cloud Monitoring via log-based metrics on
+# the JSON run log (COMMITGUARD_RUNLOG=-).
+groups:
+  - name: commitguard
+    rules:
+      - alert: CommitGuardDown
+        expr: up{job="commitguard"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations:
+          summary: "CommitGuard is not answering /metrics"
+          runbook: "docs/OPERATIONS.md#commitguarddown"
+
+      - alert: CommitGuardWriteAttempts
+        # Calls to tools that don't exist (update_issue, set_status, ...). A healthy agent never
+        # makes these; a burst usually means an agent is following injected instructions.
+        expr: sum(increase(commitguard_tool_calls_total{outcome="rejected_before_tool"}[10m])) > 5
+        labels: { severity: ticket }
+        annotations:
+          summary: "An agent is trying tools that would write commitments (possible prompt injection)"
+          runbook: "docs/OPERATIONS.md#commitguardwriteattempts"
+
+      - alert: CommitGuardHighRefusalRate
+        expr: |
+          sum(rate(commitguard_tool_calls_total{outcome!="ok"}[15m]))
+            / clamp_min(sum(rate(commitguard_tool_calls_total[15m])), 1e-9) > 0.5
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "More than half of agent tool calls are being refused"
+          runbook: "docs/OPERATIONS.md#commitguardhighrefusalrate"
+
+      - alert: CommitGuardSlowCalls
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(commitguard_tool_latency_seconds_bucket[10m]))) > 0.5
+        for: 10m
+        labels: { severity: ticket }
+        annotations:
+          summary: "p95 tool latency is over 500 ms"
+          runbook: "docs/OPERATIONS.md#commitguardslowcalls"

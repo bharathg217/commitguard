@@ -1,46 +1,293 @@
 name: ci
 
+# Every push and pull request runs the full gate: lint and types, tests on 6 platforms,
+# the safety eval, performance budgets, supply-chain and IaC scans, and a hardened
+# container that is scanned, smoke-tested and load-tested. Releases call this same workflow
+# first, so nothing ships without passing it.
+#
+# Hardening: every action is pinned to a full commit SHA (a moved tag cannot change what runs),
+# the token is read-only unless a job needs more, checkouts don't keep credentials,
+# every job has a timeout, and the runner's outbound traffic is recorded (harden-runner).
+
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash # = bash -eo pipefail: a failing command in a pipe (e.g. `harness | tee`) fails the step
+
+env:
+  PYTHONUNBUFFERED: "1"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  FORCE_COLOR: "1"
+
 jobs:
-  test-and-eval:
+  lint:
+    name: Lint, security lint and types
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
       - run: pip install -e ".[dev]"
-      - name: Guarantee tests
-        run: pytest -q
-      - name: Eval gate (scripted, no API key needed)
-        run: python evals/harness.py
-      - uses: actions/upload-artifact@v4
+      - name: Ruff (correctness, imports, bugbear, Bandit security rules)
+        run: ruff check --output-format=github .
+      - name: Mypy
+        run: mypy
+
+  test:
+    name: Tests (${{ matrix.os }}, py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        if: runner.os == 'Linux'
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - name: Tests with coverage gate (fuzzing at CI depth)
+        env:
+          HYPOTHESIS_PROFILE: ci
+        run: pytest -q --cov --cov-report=xml --cov-report=term --junitxml=junit.xml
+      - name: Coverage summary
+        if: matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        run: |
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import xml.etree.ElementTree as ET
+          r = ET.parse("coverage.xml").getroot()
+          print(f"### Coverage: {float(r.get('line-rate')) * 100:.1f}% lines, "
+                f"{float(r.get('branch-rate')) * 100:.1f}% branches (gate: 85%)")
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always() && matrix.os == 'ubuntu-latest' && matrix.python == '3.12'
+        with:
+          name: test-reports
+          path: |
+            coverage.xml
+            junit.xml
+          retention-days: 14
+
+  evals:
+    name: Safety eval gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - name: Hijacked-agent replay (safety must be 100%)
+        run: |
+          python evals/harness.py | tee eval.txt
+          { echo '### Safety eval'; echo '```'; tail -3 eval.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: eval-report
           path: evals/report.json
+          retention-days: 30
 
-  agent-eval:
-    # Runs the same suite against a real model when the repo has an API key secret.
-    if: ${{ github.event_name == 'push' }}
+  perf:
+    name: Performance budgets
     runs-on: ubuntu-latest
-    needs: test-and-eval
-    env:
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+    timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.12"
-      - run: pip install -e ".[dev,agent]"
-      - name: Agent eval (skipped without a key)
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - run: pip install -e ".[dev]"
+      - name: Benchmarks (fail if any hot path is over budget)
+        run: pytest tests/test_perf.py --benchmark-enable --benchmark-only --benchmark-json=benchmark.json -q
+      - name: Benchmark summary
+        if: always()
         run: |
-          if [ -z "$ANTHROPIC_API_KEY" ]; then echo "No ANTHROPIC_API_KEY secret; skipping."; exit 0; fi
-          python evals/harness.py --mode agent --repeats 3
+          python - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          d = json.load(open("benchmark.json"))
+          print("### Benchmarks\n\n| hot path | mean | p99-ish (max) | ops/s |\n|---|---|---|---|")
+          for b in d["benchmarks"]:
+              s = b["stats"]
+              print(f"| {b['name']} | {s['mean']*1e3:.3f} ms | {s['max']*1e3:.3f} ms | {s['ops']:,.0f} |")
+          EOF
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: benchmark
+          path: benchmark.json
+          retention-days: 30
+
+  supply-chain:
+    name: Dependencies, secrets and IaC
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read # gitleaks reads the PR's commit range
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # full history, so secret scanning covers every commit ever pushed
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Lock file matches pyproject.toml
+        # Re-resolves starting from the existing pins (uv keeps them unless pyproject.toml forces a
+        # change), so this fails when pyproject.toml changed without `make lock`, not when PyPI moves.
+        run: |
+          pip install uv==0.11.32
+          cp requirements.lock /tmp/check.lock
+          uv pip compile pyproject.toml --python-version 3.12 --python-platform x86_64-unknown-linux-gnu \
+            --generate-hashes --quiet -o /tmp/check.lock
+          diff <(grep -v '^#' requirements.lock) <(grep -v '^#' /tmp/check.lock) \
+            || { echo "::error::requirements.lock does not match pyproject.toml; run make lock and commit it"; exit 1; }
+      - name: Known vulnerabilities in pinned dependencies (pip-audit)
+        run: |
+          pip install pip-audit==2.10.1
+          pip-audit --strict --require-hashes --disable-pip -r requirements.lock
+      - name: Secret scan of the full git history (gitleaks)
+        uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_ENABLE_UPLOAD_ARTIFACT: "false"
+      - name: Dockerfile lint (hadolint)
+        uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+      - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
+        with:
+          terraform_version: "1.9.8"
+          terraform_wrapper: false
+      - name: Terraform format and validate
+        working-directory: deploy/terraform
+        run: |
+          terraform fmt -check -diff
+          terraform init -backend=false -input=false
+          terraform validate
+      - name: IaC and Dockerfile policy scan (Checkov)
+        uses: bridgecrewio/checkov-action@fbad74212186c2f7e34d7c9ca11520926da12d14 # v12.3150.0
+        with:
+          directory: .
+          framework: terraform,dockerfile,github_actions
+          config_file: .checkov.yaml
+          quiet: true
+
+  container:
+    name: Container build, scan, smoke and load test
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write # upload the Trivy report to the Security tab
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Resolve the base image to an exact digest
+        id: base
+        run: |
+          digest=$(docker buildx imagetools inspect python:3.12-slim-bookworm --format '{{json .Manifest}}' | jq -r .digest)
+          echo "image=python:3.12-slim-bookworm@${digest}" >> "$GITHUB_OUTPUT"
+          echo "Base image: python:3.12-slim-bookworm@${digest}" >> "$GITHUB_STEP_SUMMARY"
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          push: false
+          tags: commitguard:ci
+          build-args: PYTHON_IMAGE=${{ steps.base.outputs.image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Vulnerability scan (Trivy, fails on fixable HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: commitguard:ci
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+      - name: Full report for the Security tab
+        if: always()
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: commitguard:ci
+          format: sarif
+          output: trivy.sarif
+          skip-setup-trivy: true
+      - uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always() && hashFiles('trivy.sarif') != '' && github.event.pull_request.head.repo.fork != true && github.actor != 'dependabot[bot]'
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-image
+      - name: Smoke test (read-only rootfs, no capabilities, non-root) and load test
+        run: scripts/smoke_test.sh commitguard:ci
+      - name: Load test summary
+        if: always()
+        run: cat loadtest-report.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: container-reports
+          path: |
+            loadtest-report.json
+            loadtest-report.md
+            smoke-container.log
+          retention-days: 14

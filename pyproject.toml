@@ -1,6 +1,6 @@
 [project]
 name = "commitguard-mcp"
-version = "0.2.0"
+version = "0.3.0"
 description = "An issue-tracker MCP server where agents can read, comment and propose, but can never write a commitment (owner, due date, status)."
 readme = "README.md"
 requires-python = ">=3.11"
@@ -27,7 +27,15 @@ Security = "https://github.com/bharathg217/commitguard/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 agent = ["anthropic>=0.40"]
-dev = ["pytest>=8"]
+dev = [
+  "pytest>=8",
+  "pytest-cov>=5",
+  "pytest-benchmark>=4",
+  "hypothesis>=6.100",
+  "ruff>=0.17,<0.18",
+  "mypy>=2.3,<2.4",
+  "types-PyYAML",
+]
 
 [project.scripts]
 commitguard-server = "commitguard.server:main"
@@ -43,3 +51,35 @@ where = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+addopts = "--benchmark-disable"
+
+[tool.coverage.run]
+source = ["commitguard"]
+branch = true
+
+[tool.coverage.report]
+fail_under = 85
+show_missing = true
+skip_covered = true
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# E/F/W: correctness, I: imports, B: bugbear, S: Bandit security rules (flake8-bandit), UP: modern syntax
+select = ["E", "F", "W", "I", "B", "S", "UP"]
+ignore = ["S101", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "B"]
+"evals/**" = ["S"]
+"src/commitguard/demo.py" = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src/commitguard"]
+ignore_missing_imports = true
+check_untyped_defs = true
+warn_unused_ignores = true

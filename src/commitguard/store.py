@@ -18,7 +18,7 @@ import json
 import re
 import sqlite3
 import uuid
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -73,12 +73,19 @@ PROPOSAL_TTL_DAYS = 7
 
 
 def now() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return datetime.now(UTC).isoformat(timespec="seconds")
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(path), check_same_thread=False)
+    """Open the database. One connection must not be used by two threads at once: the server
+    serializes tool calls on it (see server.build_server). Other processes (the review CLI)
+    get their own connection; WAL mode and a busy timeout let them work alongside the server."""
+    conn = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 10000")
+    if str(path) != ":memory:":
+        conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     return conn
 
@@ -200,7 +207,7 @@ class AgentClient:
                 " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, key, self.agent_id, run_id, json.dumps(changes, sort_keys=True),
                  json.dumps(before, sort_keys=True), rationale, json.dumps(evidence), now(),
-                 (datetime.now(timezone.utc) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
+                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
             )
             audit(self._conn, f"agent:{self.agent_id}", "propose",
                   {"issue": key, "proposal": pid, "run": run_id, "changes": changes})

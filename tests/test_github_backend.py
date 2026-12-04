@@ -73,3 +73,15 @@ def test_reviewer_applies_status_owner_and_due_as_one_patch(tmp_path):
     assert body["state"] == "closed" and body["assignees"] == ["mei"]
     assert "status:done" in body["labels"] and "due:2026-12-12" in body["labels"]
     assert "status:in_progress" not in body["labels"]
+
+
+def test_api_base_must_be_https_except_loopback():
+    import pytest
+
+    from commitguard.trackers import AGENT_ALLOW, GitHubHTTP
+
+    for bad in ("http://api.github.com", "file:///etc/passwd", "ftp://x", "http://10.0.0.1"):
+        with pytest.raises(ValueError, match="https"):
+            GitHubHTTP("t", AGENT_ALLOW, base=bad)
+    GitHubHTTP("t", AGENT_ALLOW, base="http://127.0.0.1:9")
+    GitHubHTTP("t", AGENT_ALLOW)

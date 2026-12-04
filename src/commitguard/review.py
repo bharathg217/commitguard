@@ -32,7 +32,8 @@ class SqliteReviewerTracker(SqliteAgentTracker):
         if not cols:
             return
         sets = ", ".join(f"{self._COLUMNS[c]} = ?" for c in cols)
-        self._conn.execute(f"UPDATE issues SET {sets}, updated_at = ? WHERE id = ?",
+        # Column names come from the fixed _COLUMNS map above, never from input; values are bound.
+        self._conn.execute(f"UPDATE issues SET {sets}, updated_at = ? WHERE id = ?",  # noqa: S608
                            [changes[c] for c in cols] + [_now(), issue_id])
 
 
