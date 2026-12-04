@@ -15,6 +15,11 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      platforms:
+        description: "'all' tests on Linux and macOS; 'linux' tests on Linux only (releases: main already passed macOS)"
+        type: string
+        default: all
 
 permissions:
   contents: read
@@ -62,7 +67,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pushes and pull requests test Linux and macOS. A release re-tests on Linux only: the tagged
+        # commit already passed macOS on main, and a macOS runner shortage must not block a release.
+        os: ${{ fromJSON(inputs.platforms == 'linux' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
         python: ["3.11", "3.12", "3.13"]
     steps:
       - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
