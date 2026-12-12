@@ -1,0 +1,24 @@
+name: Feature request
+description: Suggest an improvement
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: The problem
+      description: What are you trying to do, and what gets in the way?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Your idea
+    validations:
+      required: true
+  - type: textarea
+    id: guarantee
+    attributes:
+      label: Effect on the guarantee
+      description: Could this let an agent set an owner, due date, status or title, or reach more than it does today? If not, say why.
+    validations:
+      required: true

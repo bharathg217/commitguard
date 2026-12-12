@@ -26,7 +26,8 @@ FROM ${PYTHON_IMAGE}
 LABEL org.opencontainers.image.title="commitguard" \
       org.opencontainers.image.description="Issue-tracker MCP server where agents propose and humans approve" \
       org.opencontainers.image.source="https://github.com/bharathg217/commitguard" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      io.modelcontextprotocol.server.name="io.github.bharathg217/commitguard"
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \

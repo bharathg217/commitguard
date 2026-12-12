@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.bharathg217/commitguard",
+  "title": "CommitGuard",
+  "description": "Issue-tracker MCP server: agents read, comment and propose, but never write a commitment.",
+  "repository": { "url": "https://github.com/bharathg217/commitguard", "source": "github" },
+  "version": "0.3.3",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "commitguard-mcp",
+      "version": "0.3.3",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}
