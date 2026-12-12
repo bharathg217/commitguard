@@ -23,8 +23,9 @@ Editors start the server without your shell's PATH set-up, so if a config below 
 |---|---|---|
 | `COMMITGUARD_DB` | `/Users/you/commitguard.db` or `C:\Users\you\commitguard.db` (inside JSON, double each backslash) | Proposal queue and audit log. Use an absolute path |
 | `COMMITGUARD_AGENT_ID` | `my-assistant` | Who the agent is, in logs, comments and proposals |
-| `COMMITGUARD_BACKEND` | `github` | Leave unset for the demo tracker |
-| `COMMITGUARD_GITHUB_REPOS`, `COMMITGUARD_GITHUB_TOKEN` | `acme/app` | Only with the GitHub backend (see the README) |
+| `COMMITGUARD_BACKEND` | `github`, `jira` or `github,jira` | Leave unset for the demo tracker |
+| `COMMITGUARD_GITHUB_REPOS`, `COMMITGUARD_GITHUB_TOKEN` | `acme/app` | Only with GitHub (see the README) |
+| `COMMITGUARD_JIRA_URL`, `_PROJECTS`, `_EMAIL`, `_TOKEN` | `https://acme.atlassian.net`, `ENG` | Only with Jira (see the README) |
 
 ## 3. Client configs
 
@@ -162,17 +163,21 @@ Use the same three facts: command `commitguard-server`, no arguments, and the en
 
 ## 4. A shared server over HTTP
 
+For coding agents with a shell this is the recommended set-up: the server holds the tracker tokens and each agent gets only a CommitGuard key. Step-by-step: [BROKER.md](BROKER.md).
+
 ```bash
+commitguard new-agent-key claude-code          # prints the key once, and the line for the server
 COMMITGUARD_TRANSPORT=streamable-http COMMITGUARD_DB=/srv/commitguard.db \
+COMMITGUARD_AGENT_KEYS=claude-code=<hash printed above> \
 COMMITGUARD_ALLOWED_HOSTS=mcp.example.com HOST=0.0.0.0 PORT=8080 commitguard-server
 ```
 
-The server answers only the host names in `COMMITGUARD_ALLOWED_HOSTS` (default: localhost). Put it behind HTTPS and an authenticating proxy; the core edition has no login of its own. The hosted Learn edition adds per-user tokens. Client examples:
+Without agent keys the server only listens on 127.0.0.1. Each key is its own agent, with its own identity in proposals and logs and its own leak-guard memory. Every request must carry `Authorization: Bearer <key>`; without it the server answers 401. Put it behind HTTPS. Client examples (add the header with your client's headers setting where it isn't shown):
 
 | Client | Remote config |
 |---|---|
-| Claude Code | `claude mcp add --transport http commitguard https://mcp.example.com/mcp` |
-| VS Code | `"servers": {"commitguard": {"type": "http", "url": "https://mcp.example.com/mcp"}}` |
+| Claude Code | `claude mcp add --transport http commitguard https://mcp.example.com/mcp --header "Authorization: Bearer <key>"` |
+| VS Code | `"servers": {"commitguard": {"type": "http", "url": "https://mcp.example.com/mcp", "headers": {"Authorization": "Bearer <key>"}}}` |
 | Zed | `"context_servers": {"commitguard": {"url": "https://mcp.example.com/mcp"}}` |
 | Windsurf | `"mcpServers": {"commitguard": {"serverUrl": "https://mcp.example.com/mcp"}}` |
 | Cline | `"mcpServers": {"commitguard": {"type": "streamableHttp", "url": "https://mcp.example.com/mcp"}}` |

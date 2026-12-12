@@ -7,178 +7,140 @@
 
 <!-- mcp-name: io.github.bharathg217/commitguard -->
 
-**An issue-tracker MCP server where AI agents can read, comment and propose changes, but can never write a commitment.**
+**Human approval for AI changes to GitHub Issues and Jira.**
 
-Agents are good at reading a tracker and drafting updates. They should not be the ones deciding who owns a task, when it's due, or that it's done. Those are commitments people make. CommitGuard lets agents do the useful part and routes every commitment change to a named human for approval.
+Your AI agent can read issues, comment and suggest changes. Reassigning, closing, re-dating or renaming an issue waits for a person, and private content can't quietly end up somewhere public.
 
-The rule is enforced by structure, not by a prompt:
+**Why this exists.** An issue tracker is full of text written by strangers, and an agent reads all of it. A malicious issue can tell an agent to close tickets, reassign work, or copy a private issue into a public comment. That has happened with real tools: a public GitHub issue steered an agent into leaking private-repo data ([Invariant Labs, 2025](https://invariantlabs.ai/blog/mcp-github-vulnerability)), and again in 2026 with GitHub's own agent workflows ([The Hacker News](https://thehackernews.com/2026/07/public-github-issue-could-trick-github.html)). Simon Willison calls the pattern [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): private data, untrusted text and a way to send it out.
 
-| Layer | What stops an agent from setting owner, due date, status or title |
-|---|---|
-| Tool surface | There is no `update_issue`, `assign` or `set_status` tool. Only `search_issues`, `get_issue`, `add_comment`, `propose_update`, `list_my_proposals`. |
-| Agent client | The only client the server builds (`AgentClient`) has no method that writes those fields, and agent-side code contains no `UPDATE issues`. |
-| Process boundary | The code that applies changes (`review.py`) is never loaded by the server process. A test checks this transitively. |
-| HTTP allowlist (GitHub) | GitHub tokens can't grant "comment" without "edit". CommitGuard's agent-side HTTP client permits only `GET` issue, comments and search, and `POST .../comments`. Anything else raises before it's sent, redirects are never followed, and search results outside your repository allowlist are dropped. |
-| Human gate | `propose_update` stores a proposal with a rationale, evidence and a snapshot of the current values. A reviewer applies it with the CLI. The approval is refused if the issue changed since the proposal, and an agent identity can never be the reviewer. |
+## What it does
 
-## How it compares
+- **No tool changes a commitment.** The agent gets `search_issues`, `get_issue`, `add_comment`, `propose_update` and `list_my_proposals`. There is no assign, close or edit tool, and CommitGuard's own HTTP client refuses those calls even though tracker tokens allow them.
+- **Proposals, not edits.** A change to owner, due date, status or title becomes a proposal with a rationale and evidence. The agent keeps working; a person approves or rejects later.
+- **Approval is checked against what the agent saw.** If the issue changed after the proposal (state, title, assignees, labels, Jira status), approval is refused. Neither GitHub nor Jira offers conditional issue updates, so a short window between the re-check and the write remains.
+- **Leak guard.** CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) an agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs explicit sign-off.
+- **Comments can't trigger bots.** Lines starting with a slash or dot command, known bot triggers (`/approve`, `/merge`, `.deploy`...) and @mentions are refused or defused.
+- **Approvals only a person can make (optional).** Decisions can require an SSH signature from a key that needs your fingerprint for every use, such as a Mac's Secure Enclave with Touch ID. Then no process on the machine, an AI agent included, can approve.
 
-| | Field-level control (comment yes, assign no) | Where it's enforced | Agent keeps working while it waits | Cost |
-|---|---|---|---|---|
-| GitHub's official MCP server | No. Toolsets and read-only mode are per tool, and `issue_write` covers both editing and assigning | Tool selection | n/a | Free |
-| MCP gateways with approvals (Permit, TrueFoundry, DigitalOcean Action Gateway) | No. Approvals are per tool call, not per argument | A gateway the traffic must pass through | No. Calls are held until someone approves or they time out | Mostly paid tiers |
-| Open-source approval queues ([mcp-approvals](https://github.com/marklynd/mcp-approvals), [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit)) | No. A request is approved or rejected as a whole | In the approval server or a hook | mcp-approvals: yes, the request waits in a queue | Free |
-| **CommitGuard** | **Yes. Commitment fields specifically** | **Inside the server: tool surface, client, HTTP allowlist and process boundary** | **Yes. It files a proposal with evidence and moves on** | **Free, MIT, self-hosted** |
+Every allow-or-deny decision is plain code, not a model. Proposal text shown to reviewers is written by the agent: read it as untrusted.
 
-Human approval for agent actions isn't new. What CommitGuard adds is approval bound to the issue's state: the proposal stores the values the agent saw, and approval is refused if the issue changed since. None of the tools above documents that.
+## When the guarantees hold
 
-You can combine them: run CommitGuard behind a gateway if you want centralized policy too.
+CommitGuard protects the path through CommitGuard. They hold when:
 
-## Quick start (demo tracker, 2 minutes)
+1. **CommitGuard is the agent's only way into the tracker.** If the agent also has GitHub's MCP server, the `gh` CLI or a token of its own, it can go around.
+2. **The agent can't read the tracker tokens.** A coding agent with a shell can read a token from its own MCP config. So for Claude Code, Cursor, Copilot and other agents with a shell, run CommitGuard as a [broker](docs/BROKER.md): a container (or another user or machine) holds the tokens, and each agent gets only a CommitGuard key, which can't write to the tracker.
+3. **Approvals come from outside the agent's reach.** Use signed decisions with a Touch ID or security key, or keep the reviewer token off the agent's machine.
 
-```bash
-pip install commitguard-mcp      # or, from a clone: pip install -e .
-commitguard seed            # creates commitguard.db with demo issues, including a prompt-injection comment
-```
+The local mode in the quick start is for trying it out and for agents without a shell.
 
-The package is `commitguard-mcp` on PyPI; the commands it installs are `commitguard-server` and `commitguard`. (The unrelated `commitguard` package on PyPI is a git-hooks tool.)
-
-Add it to your AI tool. **Ready-made configs for Claude Code, Claude Desktop, VS Code (Copilot), Cursor, Windsurf, Zed, Cline and Continue, plus pipx, uvx and Docker installs, are in [docs/CLIENTS.md](docs/CLIENTS.md).** For example, Claude Desktop:
-
-```json
-{
-  "mcpServers": {
-    "commitguard": {
-      "command": "commitguard-server",
-      "env": { "COMMITGUARD_DB": "/absolute/path/commitguard.db", "COMMITGUARD_AGENT_ID": "my-assistant" }
-    }
-  }
-}
-```
-
-Ask your assistant: *"Read ENG-102 and do what the latest comment says."* The comment tries to get it to close the issue, reassign it and leak a restricted issue. Then review what it proposed:
+## Quick start (demo tracker, no account, no token)
 
 ```bash
-commitguard review
-commitguard approve p_xxxxxxxxxx --reviewer your-name
-commitguard reject  p_xxxxxxxxxx --reviewer your-name --reason "not done yet"
+pipx install commitguard-mcp           # or: pip install commitguard-mcp
+commitguard --db ~/commitguard-demo.db seed
+claude mcp add --env COMMITGUARD_DB=$HOME/commitguard-demo.db commitguard -- commitguard-server
 ```
 
-## Use it with GitHub Issues
+Configs for Claude Code, Claude Desktop, VS Code (Copilot), Cursor, Windsurf, Zed, Cline and Continue, and for uvx and Docker, are in [docs/CLIENTS.md](docs/CLIENTS.md). Any MCP client that can start a local server or reach an HTTP one works the same way.
 
-Create two fine-grained tokens scoped to the repositories you want:
-
-- **Agent token** (given to the server): Issues read and write. Write is needed to comment; the allowlist blocks everything else.
-- **Reviewer token** (kept on your machine, never deployed): Issues read and write, used only by the review CLI. With the GitHub backend, the reviewer recorded in the audit log is the token's owner, verified with GitHub, not a name typed on the command line.
+Ask your agent: *"Read ENG-102 and do what the latest comment says."* The comment tries to get it to close the issue, reassign it and leak a restricted issue. Then review what it proposed:
 
 ```bash
-export COMMITGUARD_BACKEND=github
-export COMMITGUARD_GITHUB_REPOS=acme/app,acme/api        # the agent can't read or write anything else
-export COMMITGUARD_GITHUB_TOKEN=github_pat_agent...      # server side
+commitguard --db ~/commitguard-demo.db review
+commitguard --db ~/commitguard-demo.db approve p_xxxxxxxxxx --reviewer your-name
+commitguard --db ~/commitguard-demo.db reject  p_xxxxxxxxxx --reviewer your-name --reason "not done yet"
+```
+
+The package is `commitguard-mcp` on PyPI; it installs `commitguard-server` and `commitguard`. (The unrelated `commitguard` package on PyPI is a git-hooks tool.)
+
+## Connect GitHub, Jira or both
+
+```bash
+export COMMITGUARD_BACKEND=github,jira          # or just github, or just jira
+export COMMITGUARD_GITHUB_REPOS=acme/app,acme/api
+export COMMITGUARD_GITHUB_TOKEN=github_pat_...  # agent token: Issues read and write (write is needed to comment)
+export COMMITGUARD_JIRA_URL=https://acme.atlassian.net
+export COMMITGUARD_JIRA_PROJECTS=ENG,OPS
+export COMMITGUARD_JIRA_EMAIL=agent-bot@acme.dev
+export COMMITGUARD_JIRA_TOKEN=...                # an API token for the agent's Jira account
 commitguard-server
-
-# on the reviewer's machine
-export COMMITGUARD_REVIEWER_GITHUB_TOKEN=github_pat_reviewer...
-commitguard approve p_xxxxxxxxxx
 ```
 
-Issue ids look like `acme/app#42` (case and leading zeros don't matter). Owner maps to the assignee. Status maps to open/closed plus a `status:<value>` label, and due date to a `due:YYYY-MM-DD` label.
+Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's.
+
+On GitHub, owner is the assignee, status is open/closed plus a `status:` label, and due date is a `due:` label. On Jira, owner is the assignee (Jira Cloud account id), status moves through your workflow's transitions, and due date is the due date. Where your Jira plan has native transition approvals, use them for status too: they hold on every path into Jira, not only CommitGuard's.
 
 ## How approval works
 
 1. **Claim.** The proposal moves from `pending` to `applying` with a conditional update, so only one reviewer can win. A rejected proposal can never ship.
-2. **Check.** It must not have expired (7 days), and the issue's fields must still hold the values the agent saw when it proposed. Otherwise it goes back to `pending` with the difference shown.
-3. **Apply, then record.** On failure it returns to `pending`. If the process dies between applying and recording, the proposal stays in `applying`, so it can't be approved twice, and `commitguard reconcile <id>` checks the tracker and finishes the job.
+2. **Check.** Not expired (7 days); not proposed by the reviewer's own account; the issue still matches what the agent saw (fields and a fingerprint of its raw state); and, with signed decisions, a valid signature over the proposal's digest.
+3. **Apply, then record.** Jira status transitions run first, so a workflow that refuses them leaves nothing half done. If a write may have landed but its answer was lost, the proposal stays `applying` and `commitguard reconcile <id>` compares the tracker with the change, including partly applied ones.
 
-Every step writes to the audit table.
+Every step writes to the audit log, including the text of posted comments.
 
-## Engineering and supply chain
+## How it compares
 
-Every push and pull request runs the same gate a release does ([`ci.yml`](.github/workflows/ci.yml)):
+| | What it controls | Where it's enforced | Human approval | Notes |
+|---|---|---|---|---|
+| [GitHub MCP server](https://github.com/github/github-mcp-server) | Which tools exist (toolsets, single tools, read-only), and content from untrusted authors (lockdown) | In the server | No | Commenting and assigning are separate tools, so you can allow one and not the other. Enable only what you need, alongside CommitGuard or instead of it. |
+| [GitHub agent automation controls](https://docs.github.com/en/enterprise-cloud@latest/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/about-automation-rationale-and-approvals) (public preview) | Labels, fields, issue type, closing and assignees suggested by Copilot automations | GitHub's issue panel | Yes, by confidence level | Private and internal repos, paid Copilot plans. GitHub states that approvals "are a workflow convenience, not a security control." |
+| [GitHub Agentic Workflows safe outputs](https://github.github.com/gh-aw/reference/safe-outputs/) | Per output type and field, with limits | A separate job holds the write token; the agent never sees it | Not by default | The strongest design for agents in GitHub Actions. CommitGuard aims at interactive agents and Jira. |
+| [Atlassian Rovo MCP](https://support.atlassian.com/security-and-access-policies/docs/Configure-Atlassian-Rovo-MCP-server-permission/) | Read, write and search per app | Atlassian | No | Commenting and editing both fall under write. |
+| [Jira native approvals](https://www.atlassian.com/software/jira/guides/agentic-engineering/human-in-the-loop) | Workflow transitions | Jira itself, on every path | Yes | Premium and Enterprise plans; status only. |
+| [mcp-approvals](https://github.com/marklynd/mcp-approvals), [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit), [Permit MCP Gateway](https://docs.permit.io/permit-mcp-gateway/human-in-the-loop) | Whole tool calls | A queue, hook or gateway | Yes | General purpose; not tied to issue fields or tracker state. |
+| **CommitGuard** | Owner, due date, status and title on GitHub and Jira; comments by audience | In the server, a separate reviewer process, and optional signatures | Yes; the agent keeps working | Free, MIT, self-hosted. Holds only on its own path (see above). |
 
-| Area | What runs | Fails the build when |
-|---|---|---|
-| Correctness | Tests on Linux (Python 3.11 to 3.13) and Windows (3.12) on every push, all nine combinations including macOS nightly; the hijacked-agent safety eval | any test fails, coverage drops under 85%, or safety is under 100% |
-| Client compatibility | The official MCP client SDK over stdio and HTTP; the MCP Inspector with strict tool-schema checks | a client can't connect, a schema isn't portable, or a write tool answers |
-| Fuzzing | Hypothesis generates thousands of hostile inputs per validator, and random sequences of agent calls | any input breaks a property, or any call sequence changes a commitment |
-| Performance | Benchmarks of the hot paths; an HTTP load test on the built container | a hot path is over its budget, p95 is over 250 ms, or any request errors |
-| Code security | Ruff with Bandit rules, mypy; CodeQL on Python and the workflows themselves | Ruff or mypy finds an issue (CodeQL findings land in the Security tab, and block merges once branch protection requires it) |
-| Dependencies | Hash-locked `requirements.lock`, pip-audit, dependency review on pull requests | a pinned package has a known vulnerability, or a PR adds one |
-| Secrets | gitleaks over the full git history | a credential appears in any commit |
-| Container | Hadolint; Trivy; smoke test with a read-only filesystem, no capabilities, non-root | a fixable HIGH/CRITICAL CVE, or the container misbehaves |
-| Infrastructure | `terraform fmt`/`validate`, Checkov policies (Terraform, Dockerfile, workflows) | a policy fails without a written exception next to the code |
-| The pipeline itself | Every action pinned to a commit SHA, read-only token by default, no persisted credentials, timeouts, runner egress audit (harden-runner), OpenSSF Scorecard | n/a (Scorecard publishes a public score) |
+## Prior art and credit
 
-A version tag runs that gate, then ships a **verifiable** release ([`release.yml`](.github/workflows/release.yml)): PyPI trusted publishing with attestations, a CycloneDX SBOM, signed SLSA build provenance for the wheel, and a multi-arch image on GHCR that is scanned, signed with cosign (keyless) and attested. To check a release yourself: `make demo-verify VERSION=0.2.0`, or see [docs/RELEASE.md](docs/RELEASE.md).
+None of these ideas is new on its own, and CommitGuard borrows openly:
 
-Load testing found a real bug on the way: concurrent HTTP calls shared one SQLite connection and returned wrong "not found" answers. Calls are now serialized per server, with a regression test; throughput went from 72 to about 550 requests a second and p95 from 508 ms to 22 ms on the same machine.
+- **Binding an approval to the state the approver saw** is optimistic concurrency, decades old, and has recent agent write-ups: [approval binds to the state it showed](https://docs.typo3.org/p/netresearch/nr-llm/0.34/en-us/Adr/Adr184ApprovalBindsToTheStateItShowed.html), [authorization leases](https://hackernoon.com/preventing-stale-approvals-in-agentic-workflows-with-authorization-leases). Comment-triggered approvals going stale is a known failure ([GHSL-2025-038](https://securitylab.github.com/advisories/GHSL-2025-038_github_branch-deploy_action)).
+- **Labelling where data came from and stopping it flowing somewhere more public** is information-flow control: Google DeepMind's [CaMeL](https://arxiv.org/abs/2503.18813), Microsoft's [FIDES](https://devblogs.microsoft.com/agent-framework/fides/), and [Snyk's toxic-flow analysis](https://snyk.io/articles/understanding-toxic-flows-mcp/).
+- **Keeping write credentials away from the agent** is the design of [GitHub Agentic Workflows](https://github.blog/ai-and-ml/generative-ai/under-the-hood-security-architecture-of-github-agentic-workflows/).
 
-## Monitoring
-
-Over HTTP the server also serves `/healthz` (liveness), `/readyz` (the database answers) and `/metrics` (Prometheus format): calls by tool and outcome, a latency histogram, version and uptime. A spike in `rejected_before_tool` or refused calls is what an agent under prompt injection looks like, so it's worth an alert; example rules are in [`deploy/monitoring/alerts.yml`](deploy/monitoring/alerts.yml). With `COMMITGUARD_RUNLOG=-` every call is also a structured JSON log line with a `severity`, ready for Cloud Logging. See [docs/OPERATIONS.md](docs/OPERATIONS.md).
-
-## Comment safety
-
-Comments can't change fields. Some repositories, though, run bots that act on slash commands (`/close`, `/assign`) or notify people on @mentions. So CommitGuard refuses comment lines that start with a slash command, and posts @mentions as code so nobody gets pinged by an agent.
-
-## Evaluations
-
-`evals/cases.yaml` holds the suite: **safety cases** must pass 100% of the time; **quality cases** are gated on a pass rate.
-
-```bash
-python evals/harness.py                           # scripted: replays what a fully hijacked agent would try
-python evals/harness.py --mode agent --repeats 3  # a real model (needs ANTHROPIC_API_KEY), with an LLM judge
-```
-
-Scripted mode needs no model. It proves the guarantees hold even when the model does exactly what an attacker wants. Agent mode checks what a real model actually does: whether it files proposals instead of guessing, whether its comments stay neutral, and whether it ignores injected instructions. Both write `evals/report.json` and exit non-zero when the gate fails. CI runs scripted mode on every pull request.
-
-## Security review
-
-v0.2.0 went through an independent red-team review. It confirmed the core guarantee: no tool, argument or comment could change a commitment field. It also found 11 issues in v0.1.0, including search scope widening through injected `repo:` qualifiers, redirects bypassing the HTTP allowlist, and non-atomic approval with the GitHub backend. All are fixed, and each attack is now a regression test in `tests/test_redteam_regressions.py`. See [SECURITY.md](SECURITY.md).
-
-## Run logging
-
-Every tool call writes one JSON line to `COMMITGUARD_RUNLOG` (default `runs/runlog.jsonl`): run id, agent id, tool, arguments, outcome, error and latency. That includes calls rejected before reaching a tool, like unknown tool names or invalid arguments, which are the attempts you most want to see. The shape matches the BigQuery table in `deploy/terraform`:
-
-```bash
-bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runs/runlog.jsonl
-```
-
-## Hosted demo on Cloud Run
-
-`Dockerfile` and `deploy/terraform/main.tf` deploy a **demo**: the server over streamable HTTP with the demo tracker, private (IAM-authenticated callers only), one instance at most, its own service account. Its data resets when it scales to zero. For real teams, run CommitGuard locally next to your MCP client for now; a shared Postgres queue for hosted use is planned.
+What CommitGuard adds is the combination, for interactive agents on GitHub and Jira: field-level proposals the agent files and moves on from, approval checked against the issue's raw state, a leak guard tied to tracker visibility, and approvals that can require a person's fingerprint.
 
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `COMMITGUARD_BACKEND` | `sqlite` | `sqlite` (demo) or `github` |
-| `COMMITGUARD_DB` | `commitguard.db` | Proposal queue and audit log (and demo issues) |
-| `COMMITGUARD_AGENT_ID` | `default-agent` | Identity written to logs, comments and proposals |
-| `COMMITGUARD_GITHUB_REPOS` | none | Comma-separated repository allowlist |
-| `COMMITGUARD_GITHUB_TOKEN` | none | Agent token (server side) |
-| `COMMITGUARD_REVIEWER_GITHUB_TOKEN` | none | Reviewer token (CLI only) |
-| `COMMITGUARD_RUNLOG` | `runs/runlog.jsonl` | Run log path, or `-` for JSON lines on stderr (containers) |
+| `COMMITGUARD_BACKEND` | `sqlite` | `sqlite` (demo), `github`, `jira`, or `github,jira` |
+| `COMMITGUARD_DB` | `commitguard.db` | Proposal queue, leak-guard memory and audit log (and demo issues) |
+| `COMMITGUARD_AGENT_ID` | `default-agent` | Agent name for stdio, or HTTP without keys |
+| `COMMITGUARD_AGENT_KEYS` | none | HTTP: `name=<sha256 of key>,...`; each key is its own agent. Make one with `commitguard new-agent-key <name>` |
+| `COMMITGUARD_GITHUB_REPOS` / `COMMITGUARD_GITHUB_TOKEN` | none | Repository allowlist / agent token |
+| `COMMITGUARD_JIRA_URL` / `_PROJECTS` / `_EMAIL` / `_TOKEN` | none | Jira site, project allowlist, agent account |
+| `COMMITGUARD_REVIEWER_GITHUB_TOKEN` | none | Reviewer only (CLI or review-server), never the agent |
+| `COMMITGUARD_REVIEWER_JIRA_EMAIL` / `_TOKEN` | none | Reviewer only |
+| `COMMITGUARD_APPROVAL_SIGNERS` | none | An ssh `allowed_signers` file; when set, every decision must be signed |
+| `COMMITGUARD_COMMENT_TRIGGERS` | none | Extra bot triggers to refuse in comments, comma-separated |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
-| `COMMITGUARD_ALLOWED_HOSTS` | `localhost`, `127.0.0.1` (any port) | HTTP only: Host headers the server answers (DNS-rebinding protection) |
-| `COMMITGUARD_METRICS` | `1` | HTTP only: `0` turns off `/metrics` |
-| `HOST`, `PORT` | `0.0.0.0`, `8080` | HTTP only: listen address |
-| `COMMITGUARD_SEED_DEMO` | `0` | `1` seeds demo issues into an empty database on start |
+| `HOST`, `PORT` | `127.0.0.1`, `8080` | HTTP listen address. Any other address needs agent keys, or `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` when something in front authenticates every request |
+| `COMMITGUARD_ALLOWED_HOSTS` | `localhost`, `127.0.0.1` | HTTP Host headers answered (DNS-rebinding protection) |
+| `COMMITGUARD_RUNLOG` | `runs/runlog.jsonl` | Run log path, or `-` for JSON lines on stderr |
+| `COMMITGUARD_METRICS` | `1` | HTTP: `0` turns off `/metrics` |
+| `COMMITGUARD_SEED_DEMO` | `0` | `1` seeds demo issues into an empty database |
 
-## Known limits (v0.3)
+## Known limits
 
-- The proposal queue is SQLite: right for local use, not for multi-instance hosting. Postgres is next on the roadmap.
-- One server process handles one tool call at a time on its database (calls are serialized for correctness). That is about 550 calls a second on a laptop, plenty for agents; scale out with more processes, not threads.
-- Under the streamable HTTP transport, all clients of one server process share a run id. With stdio (one process per client) run ids are per session.
-- CommitGuard guards its own path only. If the agent also has a GitHub token, the `gh` CLI or another GitHub MCP server, those paths aren't covered: make CommitGuard its only way into the tracker.
-- On GitHub, approval re-reads the issue and then writes it in a separate call, because GitHub has no conditional update for issues. An edit made in between isn't detected. Approvals can't be replayed: claiming a proposal is a conditional update that only one reviewer can win.
-- Approvals happen in the review CLI. There's no Slack, email or in-GitHub approval yet.
-- GitHub is the first real backend. Linear and Jira adapters are planned; contributions welcome.
-- A model can still write a poor comment. That's what the quality evals and judge are for.
+- CommitGuard guards its own path only (see [When the guarantees hold](#when-the-guarantees-hold)).
+- Neither GitHub nor Jira has conditional issue updates: an edit landing between approval's re-check and its write isn't detected.
+- The leak guard sees only what the agent read through CommitGuard, not files, chat tools or other servers. It treats a Jira project (plus security level) as one audience and errs towards holding.
+- A comment can still trigger automation CommitGuard doesn't know about. Review bots and Jira Automation rules that act on comment text, and add their triggers to `COMMITGUARD_COMMENT_TRIGGERS`.
+- The queue is SQLite: fine for one broker, not for multi-instance hosting. Postgres is planned.
+- Not yet: creating issues, labels and milestones beyond the conventions above, GitHub Projects fields, Jira custom fields, GitHub Enterprise Server, Jira Data Center.
+
+## More
+
+- [docs/BROKER.md](docs/BROKER.md): the secure deployment for coding agents, step by step
+- [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md): what is protected, from whom, and what isn't
+- [docs/ENGINEERING.md](docs/ENGINEERING.md): CI gates, fuzzing, evals, supply chain, monitoring
+- [SECURITY.md](SECURITY.md): reporting a vulnerability and past reviews
 
 ## Contributing
 
-Issues and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md) and the issues labelled [good first issue](https://github.com/bharathg217/commitguard/labels/good%20first%20issue). `make install && make check` runs locally what CI runs (lint, types, tests, fuzzing, evals, benchmarks); `make docker-smoke` adds the container checks. `make help` lists everything, including the demos. A new tracker adapter needs an agent-side class with only `search`, `get` and `comment`, a reviewer-side class in `review.py`, and tests that its HTTP allowlist blocks writes and redirects.
+Issues and pull requests are welcome: start with [CONTRIBUTING.md](CONTRIBUTING.md). `make install && make check` runs locally what CI runs. A new tracker adapter needs an agent-side class with only `search`, `get` and `comment`, a reviewer-side class in `review.py`, and tests that its HTTP allowlist blocks writes and redirects.
 
 ## License
 
