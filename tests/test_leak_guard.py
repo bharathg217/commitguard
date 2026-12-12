@@ -41,7 +41,7 @@ class FakeGH(GitHubHTTP):
         if method == "POST":
             return {"id": 77, "html_url": "https://github.com/x#c77"}
         if method == "GET" and path == "/user":
-            return {"login": "bharath"}
+            return {"login": "agent-bot" if self._token == "t" else "bharath"}
         return None
 
 
@@ -150,7 +150,7 @@ def test_local_demo_tracker_applies_a_held_comment(tmp_path):
     conn = connect(tmp_path / "q.db")
     seed(conn)
     a = AgentClient(conn, SqliteAgentTracker(conn), "bot")
-    a.read_from.add("local:SEC-001")  # as if it had read a restricted issue
+    a.remember("local:SEC-001")  # as if it had read a restricted issue
     assert a.comment("ENG-101", "note", "r1")["state"] == "held"
     r = ReviewerClient(conn, SqliteReviewerTracker(conn), "priya")
     r.approve(r.pending()[0]["id"])

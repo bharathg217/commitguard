@@ -11,6 +11,7 @@ Backends:
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
@@ -184,6 +185,7 @@ class GitHubHTTP:
 
 
 AGENT_ALLOW = [
+    ("GET", re.compile(r"/user")),  # who the agent token belongs to, so it can never approve itself
     ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}", re.ASCII)),
     ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
     ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+/comments", re.ASCII)),
@@ -204,6 +206,14 @@ def sanitize_search_text(query: str) -> str:
     return " ".join(q.split())[:200]
 
 
+def fingerprint(*parts: Any) -> str:
+    """A short hash of the raw tracker state that matters for approval. Normalized fields
+    can hide a real change (a closed issue whose status label still says in_progress,
+    a swapped co-assignee, a different Jira status in the same category), so approval
+    compares this raw fingerprint too."""
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
     labels = [l["name"] for l in raw.get("labels", [])]
     due = next((l[4:] for l in labels if l.startswith("due:")), None)
@@ -215,6 +225,8 @@ def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
         "due_date": due,
         "status": status,
         "url": raw.get("html_url"),
+        "fingerprint": fingerprint(raw.get("state"), raw.get("title"), sorted(labels),
+                                   sorted(a.get("login", "") for a in raw.get("assignees") or [])),
     }
 
 
@@ -251,6 +263,16 @@ class GitHubAgentTracker:
         owner, repo, _ = parse_issue_id(issue_id)
         self._check_repo(owner, repo)
         return self.repo_audience(owner, repo)
+
+    def principal(self) -> str | None:
+        """Canonical identity of this tracker's token, e.g. github:octocat (cached)."""
+        if not hasattr(self, "_principal"):
+            try:
+                me = self._http.request("GET", "/user") or {}
+            except (RuntimeError, PermissionError):
+                me = {}
+            self._principal = f"github:{me['login'].lower()}" if me.get("login") else None
+        return self._principal
 
     def _check_repo(self, owner: str, repo: str) -> None:
         if f"{owner}/{repo}".lower() not in self._repos:

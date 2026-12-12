@@ -33,7 +33,7 @@ class FakeHTTP(GitHubHTTP):
         if path.startswith("/search/issues"):
             return {"items": FakeHTTP.search_items}
         if path == "/user":
-            return {"login": "real-reviewer"}
+            return {"login": "agent-bot" if self._token == "t" else "real-reviewer"}
         if method == "GET" and path.endswith("/issues/7"):
             return dict(ISSUE)
         if method == "GET" and "/comments" in path:

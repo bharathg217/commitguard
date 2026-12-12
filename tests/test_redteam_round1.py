@@ -100,3 +100,147 @@ def test_failed_read_during_approval_releases_the_claim(tmp_path):
     with pytest.raises(PermissionError):
         r.approve(pid)
     assert r.pending()[0]["state"] == "pending"
+
+
+# --- a01/a02/a03: normalized fields hid real changes made by a person -----------------
+def test_github_close_with_stale_status_label_is_drift(tmp_path):
+    from commitguard.review import GitHubReviewerTracker
+    from commitguard.trackers import GitHubAgentTracker
+    from test_redteam_regressions import ISSUE, FakeHTTP
+    conn = connect(tmp_path / "q.db")
+    a = AgentClient(conn, GitHubAgentTracker("t", ["acme/app"], http_cls=FakeHTTP), "bot")
+    a.propose("acme/app#7", {"status": "open"}, "reopen", ["e"], "r1")
+    original = dict(ISSUE)
+    ISSUE["state"] = "closed"  # a person closed it; the status: label still says the same thing
+    try:
+        r = ReviewerClient(conn, GitHubReviewerTracker("rt", ["acme/app"], http_cls=FakeHTTP), "x")
+        with pytest.raises(ValueError, match="changed since"):
+            r.approve(r.pending()[0]["id"])
+    finally:
+        ISSUE.clear()
+        ISSUE.update(original)
+
+
+def test_github_co_assignee_swap_is_drift(tmp_path):
+    from commitguard.review import GitHubReviewerTracker
+    from commitguard.trackers import GitHubAgentTracker
+    from test_redteam_regressions import ISSUE, FakeHTTP
+    original = dict(ISSUE)
+    ISSUE.update(assignee={"login": "alice"}, assignees=[{"login": "alice"}, {"login": "bob"}])
+    try:
+        conn = connect(tmp_path / "q.db")
+        a = AgentClient(conn, GitHubAgentTracker("t", ["acme/app"], http_cls=FakeHTTP), "bot")
+        a.propose("acme/app#7", {"owner": "eve"}, "owns it", ["e"], "r1")
+        ISSUE["assignees"] = [{"login": "alice"}, {"login": "carol"}]  # first assignee unchanged
+        r = ReviewerClient(conn, GitHubReviewerTracker("rt", ["acme/app"], http_cls=FakeHTTP), "x")
+        with pytest.raises(ValueError, match="changed since"):
+            r.approve(r.pending()[0]["id"])
+    finally:
+        ISSUE.clear()
+        ISSUE.update(original)
+
+
+def test_jira_move_within_the_same_status_category_is_drift(tmp_path):
+    from commitguard.jira import JiraAgentTracker
+    from commitguard.review import JiraReviewerTracker
+    from test_jira_backend import BASE, FakeJira, issue
+    FakeJira.state = {}
+    conn = connect(tmp_path / "q.db")
+    a = AgentClient(conn, JiraAgentTracker(BASE, "bot@acme.dev", "t", ["ENG"], http_cls=FakeJira), "bot")
+    a.propose("ENG-7", {"status": "done"}, "fixed", ["e"], "r1")
+    moved = issue(status="On Hold - Legal", cat="indeterminate")  # still "in_progress" after mapping
+    moved["fields"]["status"]["id"] = "10077"
+    FakeJira.state["issue"] = moved
+    r = ReviewerClient(conn, JiraReviewerTracker(BASE, "me@acme.dev", "t", ["ENG"], http_cls=FakeJira), "x")
+    with pytest.raises(ValueError, match="changed since"):
+        r.approve(r.pending()[0]["id"])
+    FakeJira.state = {}
+
+
+# --- a04: agent token and reviewer token belong to the same account ------------------
+def test_same_account_cannot_approve_its_own_agents_proposal(tmp_path):
+    from commitguard.review import GitHubReviewerTracker
+    from commitguard.trackers import GitHubAgentTracker
+    from test_redteam_regressions import FakeHTTP
+    conn = connect(tmp_path / "q.db")
+    a = AgentClient(conn, GitHubAgentTracker("t", ["acme/app"], http_cls=FakeHTTP), "my-assistant")
+    a.propose("acme/app#7", {"owner": "mei"}, "owns it", ["e"], "r1")
+    # The reviewer runs with the very same token (so the same GitHub account).
+    r = ReviewerClient(conn, GitHubReviewerTracker("t", ["acme/app"], http_cls=FakeHTTP), "x")
+    with pytest.raises(PermissionError, match="same account"):
+        r.approve(r.pending()[0]["id"])
+    assert r.pending()[0]["state"] == "pending"
+
+
+# --- a11: private content laundered into a public title ------------------------------
+def test_title_written_after_a_private_read_needs_explicit_acknowledgement(tmp_path):
+    from commitguard.review import GitHubReviewerTracker
+    from commitguard.trackers import GitHubAgentTracker
+    from test_leak_guard import FakeGH
+    FakeGH.sent, FakeGH.fail_meta = [], False
+    conn = connect(tmp_path / "q.db")
+    a = AgentClient(conn, GitHubAgentTracker("t", ["acme/app", "acme/secret"], http_cls=FakeGH), "bot")
+    a.get("acme/secret#3")
+    a.propose("acme/app#1", {"title": "Typo in README (acquiring Initech Q1)"}, "typo", ["e"], "r1")
+    r = ReviewerClient(conn, GitHubReviewerTracker("rt", ["acme/app", "acme/secret"], http_cls=FakeGH), "x")
+    [p] = r.pending()
+    assert p["leak_sources"] == ["github:acme/secret"]
+    with pytest.raises(PermissionError, match="allow-leak"):
+        r.approve(p["id"])
+    assert not [s for s in FakeGH.sent if s[0] == "PATCH"]
+    r.approve(p["id"], allow_leak=True)  # a person looked and decided
+    assert [s for s in FakeGH.sent if s[0] == "PATCH"]
+
+
+# --- a12: the leak guard forgot everything on restart or in a second process ---------
+def test_leak_memory_survives_a_new_process(tmp_path):
+    from commitguard.trackers import GitHubAgentTracker
+    from test_leak_guard import FakeGH
+    FakeGH.sent, FakeGH.fail_meta = [], False
+    first = AgentClient(connect(tmp_path / "q.db"),
+                        GitHubAgentTracker("t", ["acme/app", "acme/secret"], http_cls=FakeGH), "bot")
+    first.get("acme/secret#3")
+    del first  # the server restarts
+    second = AgentClient(connect(tmp_path / "q.db"),
+                         GitHubAgentTracker("t", ["acme/app", "acme/secret"], http_cls=FakeGH), "bot")
+    assert second.comment("acme/app#1", "summary", "r2")["state"] == "held"
+
+
+def test_leak_memory_is_per_agent(tmp_path):
+    from commitguard.trackers import GitHubAgentTracker
+    from test_leak_guard import FakeGH
+    FakeGH.sent, FakeGH.fail_meta = [], False
+    conn = connect(tmp_path / "q.db")
+    t = GitHubAgentTracker("t", ["acme/app", "acme/secret"], http_cls=FakeGH)
+    AgentClient(conn, t, "team-a-bot").get("acme/secret#3")
+    other = AgentClient(conn, t, "team-b-bot")
+    assert "comment_id" in other.comment("acme/app#1", "summary", "r1")
+
+
+# --- a13: Jira security levels, restricted comments and service desks ----------------
+def test_jira_security_level_and_service_desk_are_separate_audiences(tmp_path):
+    from commitguard.jira import JiraAgentTracker
+    from test_jira_backend import BASE, FakeJira, issue
+    FakeJira.state, FakeJira.sent = {}, []
+    secured = issue()
+    secured["fields"]["security"] = {"id": "10500"}
+    FakeJira.state["issue"] = secured
+    conn = connect(tmp_path / "q.db")
+    a = AgentClient(conn, JiraAgentTracker(BASE, "bot@acme.dev", "t", ["ENG"], http_cls=FakeJira), "bot")
+    a.get("ENG-7")
+    FakeJira.state["issue"] = issue()  # same project, no security level
+    assert a.comment("ENG-7", "summary", "r1")["state"] == "held"
+    desk = issue()
+    desk["fields"]["project"] = {"key": "ENG", "projectTypeKey": "service_desk"}
+    FakeJira.state["issue"] = desk
+    b = AgentClient(conn, JiraAgentTracker(BASE, "bot@acme.dev", "t", ["ENG"], http_cls=FakeJira), "bot2")
+    b.get("ENG-7")  # read the desk ticket itself: private to the project
+    assert b.comment("ENG-7", "reply", "r1")["state"] == "held"  # a REST comment can reach the customer
+    FakeJira.state = {}
+
+
+def test_comment_bodies_are_kept_in_the_audit(tmp_path):
+    conn = seeded(tmp_path)
+    AgentClient(conn, SqliteAgentTracker(conn), "bot").comment("ENG-101", "status: fixed", "r1")
+    [detail] = [r[0] for r in conn.execute("SELECT detail FROM audit WHERE action = 'comment'")]
+    assert '"body": "status: fixed"' in detail

@@ -62,7 +62,8 @@ def test_unknown_write_tool_is_refused(server):
 # --- the agent client cannot write commitments --------------------------------
 def test_agent_client_has_no_write_methods_for_commitments():
     public = {m for m in dir(AgentClient) if not m.startswith("_")}
-    assert public == {"search", "get", "comment", "propose", "my_proposals"}
+    # remember / read_from / principal are leak-guard memory and identity, not writes to issues
+    assert public == {"search", "get", "comment", "propose", "my_proposals", "remember", "read_from", "principal"}
     for tracker_cls in (SqliteAgentTracker, GitHubAgentTracker):
         methods = {m for m in dir(tracker_cls) if not m.startswith("_")}
         assert "apply" not in methods, tracker_cls

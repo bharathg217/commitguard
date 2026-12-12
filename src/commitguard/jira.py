@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .trackers import STATUSES, ApplyUncertain, _NoRedirect
+from .trackers import PUBLIC, STATUSES, ApplyUncertain, _NoRedirect, fingerprint
 
 JIRA_KEY = re.compile(r"^(?P<project>[A-Z][A-Z0-9_]{0,9})-(?P<num>[1-9][0-9]{0,9})$", re.ASCII)
 _PROJECT = re.compile(r"^[A-Z][A-Z0-9_]{0,9}$", re.ASCII)
@@ -31,6 +31,7 @@ JIRA_AGENT_ALLOW = [
     ("GET", re.compile(rf"{_API}/issue/{_KEY_PATH}", re.ASCII)),
     ("GET", re.compile(rf"{_API}/issue/{_KEY_PATH}/comment", re.ASCII)),
     ("GET", re.compile(rf"{_API}/search/jql")),
+    ("GET", re.compile(rf"{_API}/myself")),  # the agent token's identity, so it can never approve itself
     ("POST", re.compile(rf"{_API}/issue/{_KEY_PATH}/comment", re.ASCII)),
 ]
 
@@ -153,12 +154,19 @@ def adf_doc(*paragraphs: str) -> dict:
         {"type": "paragraph", "content": [{"type": "text", "text": p}]} for p in paragraphs if p]}
 
 
-_FIELDS = "summary,assignee,duedate,status,project"
+_FIELDS = "summary,assignee,duedate,status,project,security"
 
 
 def _jira_issue(raw: dict, site: str) -> dict:
     f = raw.get("fields") or {}
     assignee = f.get("assignee") or {}
+    project = parse_jira_key(raw["key"])[0]
+    host = urllib.parse.urlsplit(site).hostname
+    label = f"jira:{host}/{project}"
+    security = (f.get("security") or {}).get("id")
+    if security:
+        label += f"#security={security}"  # an issue security level narrows who can read it
+    service_desk = (f.get("project") or {}).get("projectTypeKey") == "service_desk"
     return {
         "id": raw["key"],
         "title": f.get("summary", ""),
@@ -167,6 +175,12 @@ def _jira_issue(raw: dict, site: str) -> dict:
         "due_date": f.get("duedate"),
         "status": jira_status(f.get("status")),
         "url": f"{site}/browse/{raw['key']}",
+        "fingerprint": fingerprint((f.get("status") or {}).get("id"), assignee.get("accountId"),
+                                   f.get("duedate"), f.get("summary"), security),
+        "read_audiences": [label],
+        # Comments added through the REST API on a service-management project can be
+        # visible to the customer, so treat that target as public.
+        "comment_audience": PUBLIC if service_desk else label,
     }
 
 
@@ -190,9 +204,19 @@ class JiraAgentTracker:
         return f"{project}-{num}"
 
     def audience(self, issue_id: str) -> str:
-        """Jira projects are never treated as public: who can read one is set in Jira."""
+        """Jira projects are never treated as public: who can read one is set in Jira.
+        (Issues carry a finer label, with any security level, in read_audiences.)"""
         project, _ = parse_jira_key(self._check(issue_id))
         return f"jira:{urllib.parse.urlsplit(self._site).hostname}/{project}"
+
+    def principal(self) -> str | None:
+        if not hasattr(self, "_principal"):
+            try:
+                me = self._http.request("GET", f"{_API}/myself") or {}
+            except (RuntimeError, PermissionError):
+                me = {}
+            self._principal = f"jira:{me['accountId']}" if me.get("accountId") else None
+        return self._principal
 
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
@@ -225,6 +249,9 @@ class JiraAgentTracker:
         issue["body"] = adf_text((raw.get("fields") or {}).get("description")).strip()
         res = self._http.request("GET", f"{_API}/issue/{key}/comment?orderBy=-created&maxResults=50") or {}
         comments = list(reversed(res.get("comments", [])))
+        if any(c.get("visibility") or c.get("jsdPublic") is False for c in comments):
+            # Restricted (role/group) or internal service-desk comments: narrower still.
+            issue["read_audiences"] = issue["read_audiences"] + [issue["read_audiences"][0] + "#restricted"]
         issue["comments"] = [{"author": (c.get("author") or {}).get("displayName"),
                               "author_id": (c.get("author") or {}).get("accountId"),
                               "body": adf_text(c.get("body")).strip(), "created_at": c.get("created")}
@@ -273,6 +300,10 @@ class RoutedAgentTracker:
 
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
+
+    def principal(self) -> str | None:
+        found = [t.principal() for t in (self._github, self._jira) if t is not None]
+        return ",".join(sorted(p for p in found if p)) or None
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         return self._pick(issue_id).comment(issue_id, body, agent_id)

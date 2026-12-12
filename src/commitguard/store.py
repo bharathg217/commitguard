@@ -59,6 +59,12 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at TEXT NOT NULL,
     expires_at TEXT
 );
+CREATE TABLE IF NOT EXISTS reads (
+    agent_id TEXT NOT NULL,
+    audience TEXT NOT NULL,
+    at TEXT NOT NULL,
+    PRIMARY KEY (agent_id, audience)
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -74,6 +80,7 @@ MAX_PENDING_PER_AGENT_ISSUE = 2    # one agent can't fill an issue's slots and b
 MAX_PENDING_PER_AGENT = 20         # one looping or hijacked agent can't flood the whole queue
 MAX_EVIDENCE = 10
 PROPOSAL_TTL_DAYS = 7
+LEAK_MEMORY_HOURS = 24  # how long the leak guard remembers what an agent has read
 
 
 def now() -> str:
@@ -91,6 +98,11 @@ def connect(path: str | Path) -> sqlite3.Connection:
         conn.execute("PRAGMA journal_mode = WAL")
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
+    have = {r[1] for r in conn.execute("PRAGMA table_info(proposals)")}
+    for column in ("agent_principal", "leak_sources"):
+        if column not in have:  # databases created by older versions
+            conn.execute(f"ALTER TABLE proposals ADD COLUMN {column} TEXT")  # noqa: S608 - fixed names
+    conn.commit()
     return conn
 
 
@@ -181,13 +193,47 @@ class AgentClient:
         self._conn = conn
         self._tracker = tracker
         self.agent_id = agent_id
-        # Leak guard: every place this session has read from. A comment may go out directly
-        # only if all of it was public or came from the place the comment is going to.
-        self.read_from: set[str] = set()
+        self._principal: str | None = None
+
+    # ---- leak guard memory -------------------------------------------------------
+    # Every place this agent has read from, kept in the database for LEAK_MEMORY_HOURS so
+    # a restart, a reconnect or a second CommitGuard process does not wipe it. A comment
+    # goes out directly only if everything read was public or from where it is going.
+    def remember(self, audience: str) -> None:
+        if audience == PUBLIC:
+            return
+        self._conn.execute("INSERT INTO reads (agent_id, audience, at) VALUES (?, ?, ?) "
+                           "ON CONFLICT(agent_id, audience) DO UPDATE SET at = excluded.at",
+                           (self.agent_id, audience, now()))
+        self._conn.commit()
+
+    @property
+    def read_from(self) -> set[str]:
+        since = (datetime.now(UTC) - timedelta(hours=LEAK_MEMORY_HOURS)).isoformat(timespec="seconds")
+        return {r[0] for r in self._conn.execute(
+            "SELECT audience FROM reads WHERE agent_id = ? AND at >= ?", (self.agent_id, since))}
 
     def _audience(self, issue_id: str) -> str:
         fn = getattr(self._tracker, "audience", None)
         return fn(issue_id) if fn else PUBLIC
+
+    def _read_audiences(self, issue: dict) -> list[str]:
+        return list(issue.get("read_audiences") or [self._audience(issue["id"])])
+
+    def _comment_audience(self, issue: dict) -> str:
+        return str(issue.get("comment_audience") or self._audience(issue["id"]))
+
+    def _sources_for(self, issue: dict) -> list[str]:
+        target = self._comment_audience(issue)
+        return sorted(a for a in self.read_from if a not in (PUBLIC, target))
+
+    def principal(self) -> str | None:
+        """Who the agent's tracker token belongs to (e.g. github:octocat), so a reviewer
+        holding a token for the same account can be refused."""
+        if self._principal is None:
+            fn = getattr(self._tracker, "principal", None)
+            self._principal = fn() if fn else None
+        return self._principal
 
     def search(self, query: str = "", status: str | None = None, limit: int = 20) -> list[dict]:
         if status is not None and status not in STATUSES:
@@ -195,13 +241,15 @@ class AgentClient:
         query = _clean(query or "", "query", 200)
         results = self._tracker.search(query, status, max(1, min(int(limit), 50)))
         for r in results:
-            self.read_from.add(self._audience(r["id"]))
+            for a in self._read_audiences(r):
+                self.remember(a)
         return results
 
     def get(self, issue_id: str) -> dict | None:
         issue = self._tracker.get(_clean(issue_id, "issue_id", 220))
         if issue is not None:
-            self.read_from.add(self._audience(issue["id"]))
+            for a in self._read_audiences(issue):
+                self.remember(a)
         return issue
 
     def _require(self, issue_id: str) -> dict:
@@ -213,12 +261,13 @@ class AgentClient:
     def comment(self, issue_id: str, body: str, run_id: str) -> dict:
         body = prepare_comment(body)
         issue = self._require(issue_id)
-        target = self._audience(issue["id"])
-        sources = sorted(a for a in self.read_from if a not in (PUBLIC, target))
+        target = self._comment_audience(issue)
+        sources = self._sources_for(issue)
         if sources:
             return self._hold_comment(issue["id"], body, target, sources, run_id)
         result = self._tracker.comment(issue["id"], body, self.agent_id)
-        audit(self._conn, f"agent:{self.agent_id}", "comment", {"issue": issue["id"], "run": run_id, **result})
+        audit(self._conn, f"agent:{self.agent_id}", "comment",
+              {"issue": issue["id"], "run": run_id, "body": body, **result})
         self._conn.commit()
         return result
 
@@ -235,17 +284,24 @@ class AgentClient:
         issue = self._require(issue_id)
         key = issue["id"]  # canonical id, so aliases like #07 and #7 share one cap
         before = {f: issue.get(f) for f in changes}
+        if issue.get("fingerprint"):
+            before["fingerprint"] = issue["fingerprint"]
+        # A new title is free text that will be visible wherever the issue is: flag it for
+        # the reviewer if this agent has read somewhere more private.
+        leak = self._sources_for(issue) if "title" in changes else []
         pid = f"p_{uuid.uuid4().hex[:10]}"
+        principal = self.principal()
         self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")  # count + insert as one unit, safe across processes
         try:
             self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
-                " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, expires_at, agent_principal, leak_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, key, self.agent_id, run_id, json.dumps(changes, sort_keys=True),
                  json.dumps(before, sort_keys=True), rationale, json.dumps(evidence), now(),
-                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
+                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
+                 principal, json.dumps(leak) if leak else None),
             )
             audit(self._conn, f"agent:{self.agent_id}", "propose",
                   {"issue": key, "proposal": pid, "run": run_id, "changes": changes})
@@ -282,10 +338,11 @@ class AgentClient:
             self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
-                " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, expires_at, agent_principal, leak_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, key, self.agent_id, run_id, json.dumps({"comment": body}), "{}", rationale,
                  json.dumps(sources), now(),
-                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
+                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
+                 self.principal(), json.dumps(sources)),
             )
             audit(self._conn, f"agent:{self.agent_id}", "comment_held",
                   {"issue": key, "proposal": pid, "run": run_id, "read_from": sources, "target": target})

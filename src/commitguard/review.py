@@ -55,6 +55,7 @@ class GitHubReviewerTracker(GitHubAgentTracker):
         if not self._repos:
             raise ValueError("set COMMITGUARD_GITHUB_REPOS")
         self._http = http_cls(token, REVIEWER_ALLOW)
+        self._visibility = {}
 
     def identity(self) -> str | None:
         """The reviewer is whoever owns the reviewer token, not a name typed on the command line."""
@@ -115,6 +116,9 @@ class ReviewerClient:
         self._tracker = tracker
         self.reviewer = name
         self.verified = bool(verified)
+        fn = getattr(tracker, "principal", None)
+        found = fn() if fn else None
+        self.principals = {p for p in (found or "").split(",") if p}
 
     def pending(self) -> list[dict]:
         self.expire_stale()
@@ -123,6 +127,7 @@ class ReviewerClient:
         for r in rows:
             for k in ("changes", "before", "evidence"):
                 r[k] = json.loads(r[k])
+            r["leak_sources"] = json.loads(r["leak_sources"]) if r.get("leak_sources") else []
         return rows
 
     def expire_stale(self) -> int:
@@ -153,13 +158,20 @@ class ReviewerClient:
                 (proposal_id,))
             audit(self._conn, self.reviewer, "approve_aborted", {"proposal": proposal_id, "reason": reason})
 
-    def approve(self, proposal_id: str) -> dict:
+    def approve(self, proposal_id: str, allow_leak: bool = False) -> dict:
         self.expire_stale()
         row = self._claim(proposal_id, "applying")
-        if row["agent_id"].casefold() == self.reviewer.casefold():
+        agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
+        if row["agent_id"].casefold() == self.reviewer.casefold() or agent_principals & self.principals:
             self._release(proposal_id, "self-approval")
-            raise PermissionError("the proposing agent cannot approve its own proposal")
+            raise PermissionError("the reviewer token belongs to the same account as the agent's token; "
+                                  "use a different account to approve")
         changes = json.loads(row["changes"])
+        if row["leak_sources"] and "comment" not in changes and not allow_leak:
+            self._release(proposal_id, "leak acknowledgement required")
+            raise PermissionError(
+                f"this new title was written after the agent read {', '.join(json.loads(row['leak_sources']))}; "
+                "check it carries nothing private, then approve with --allow-leak")
         before = json.loads(row["before"] or "{}")
         try:
             current = self._tracker.get(row["issue_id"])
@@ -334,6 +346,10 @@ class RoutedReviewerTracker:
     def identity(self) -> str | None:
         names = [n for n in (t.identity() for t in (self._github, self._jira) if t is not None) if n]
         return " / ".join(names) or None
+
+    def principal(self) -> str | None:
+        found = [t.principal() for t in (self._github, self._jira) if t is not None]
+        return ",".join(sorted(p for p in found if p)) or None
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)

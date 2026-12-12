@@ -23,6 +23,10 @@ class FakeJira(JiraHTTP):
     sent: list = []
     state: dict = {}
 
+    def __init__(self, base, email, token, allow):
+        super().__init__(base, email, token, allow)
+        self._email = email
+
     def request(self, method, path, body=None):
         if not self._allowed(method, path.split("?", 1)[0]):
             raise PermissionError(f"blocked {method} {path}")
@@ -43,6 +47,8 @@ class FakeJira(JiraHTTP):
                 {"id": "11", "to": {"name": "To Do", "statusCategory": {"key": "new"}}},
                 {"id": "31", "to": {"name": "Done", "statusCategory": {"key": "done"}}}]}
         if method == "GET" and path.endswith("/myself"):
+            if self._email.startswith("bot"):
+                return {"accountId": "bot-1", "displayName": "Agent bot"}
             return {"accountId": "999", "displayName": "Bharath"}
         return None
 
@@ -120,7 +126,7 @@ def test_agent_client_cannot_reach_write_paths():
     http = FakeJira(BASE, "e", "t", JiraAgentTracker(BASE, "e", "t", ["ENG"], http_cls=FakeJira)._http._allow)
     for method, path in [("PUT", "/rest/api/3/issue/ENG-7"), ("POST", "/rest/api/3/issue/ENG-7/transitions"),
                          ("PUT", "/rest/api/3/issue/ENG-7/assignee"), ("DELETE", "/rest/api/3/issue/ENG-7"),
-                         ("GET", "/rest/api/3/myself"), ("POST", "/rest/api/3/issue")]:
+                         ("POST", "/rest/api/3/issue"), ("GET", "/rest/api/3/user/search")]:
         with pytest.raises(PermissionError):
             http.request(method, path)
 

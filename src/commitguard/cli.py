@@ -40,6 +40,9 @@ def main() -> None:
         s.add_argument("--reviewer", default=os.environ.get("USER") or os.environ.get("USERNAME", ""))
         if name == "reject":
             s.add_argument("--reason", default="")
+        if name == "approve":
+            s.add_argument("--allow-leak", action="store_true",
+                           help="approve a title written after the agent read somewhere more private")
     args = p.parse_args()
     conn = connect(args.db)
 
@@ -69,7 +72,7 @@ def main() -> None:
         return
     try:
         reviewer = ReviewerClient(conn, reviewer_tracker(), args.reviewer)
-        action = {"approve": lambda: reviewer.approve(args.proposal_id),
+        action = {"approve": lambda: reviewer.approve(args.proposal_id, allow_leak=args.allow_leak),
                   "reject": lambda: reviewer.reject(args.proposal_id, args.reason),
                   "reconcile": lambda: reviewer.reconcile(args.proposal_id)}[args.cmd]
         result = action()
