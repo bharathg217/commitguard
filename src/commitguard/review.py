@@ -63,13 +63,13 @@ def _ssh_keygen() -> str:
     return path
 
 
-def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -> str:
-    """Sign with the reviewer's key (an agent-held key is fine: pass its .pub file).
-    A Touch ID or security-key prompt appears here."""
+def sign_bytes(message: bytes, key_path: str) -> str:
+    """Sign with the reviewer's SSH key (for a key held by an agent such as Secretive, pass
+    its .pub file). A Touch ID or security-key prompt appears here."""
     with tempfile.TemporaryDirectory() as d:
-        msg = os.path.join(d, "decision")
+        msg = os.path.join(d, "message")
         with open(msg, "wb") as f:
-            f.write(decision_message(decision, proposal_id, digest))
+            f.write(message)
         done = subprocess.run([_ssh_keygen(), "-Y", "sign", "-n", SIGNATURE_NAMESPACE, "-f", key_path, msg],  # noqa: S603
                               capture_output=True, text=True, timeout=120)
         if done.returncode != 0:
@@ -78,27 +78,52 @@ def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -
             return f.read()
 
 
-def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
-    """Return the signer's name from allowed_signers, or raise PermissionError."""
+def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -> str:
+    return sign_bytes(decision_message(decision, proposal_id, digest), key_path)
+
+
+def verify_signed(signers_file: str, message: bytes, signature: str) -> str | None:
+    """The allowed_signers name whose key signed ``message``, or None."""
     if not signature or "BEGIN SSH SIGNATURE" not in signature or len(signature) > 8000:
-        raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
-    message = decision_message(decision, proposal_id, digest)
+        return None
     keygen = _ssh_keygen()
     with tempfile.TemporaryDirectory() as d:
-        sig = os.path.join(d, "decision.sig")
+        sig = os.path.join(d, "message.sig")
         with open(sig, "w", encoding="ascii") as f:
             f.write(signature)
         found = subprocess.run([keygen, "-Y", "find-principals", "-f", signers_file, "-s", sig],  # noqa: S603
                                capture_output=True, text=True, timeout=20)
         names = [n for n in found.stdout.split() if n]
         if found.returncode != 0 or len(names) != 1:
-            raise PermissionError("the signature is not from a key in the allowed signers file")
+            return None
         checked = subprocess.run([keygen, "-Y", "verify", "-f", signers_file, "-I", names[0],  # noqa: S603
                                   "-n", SIGNATURE_NAMESPACE, "-s", sig],
                                  input=message, capture_output=True, timeout=20)
-        if checked.returncode != 0:
-            raise PermissionError("the signature does not match this decision on this proposal")
-    return names[0]
+        return names[0] if checked.returncode == 0 else None
+
+
+def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
+    """Return the signer's name from allowed_signers, or raise PermissionError."""
+    if not signature or "BEGIN SSH SIGNATURE" not in signature or len(signature) > 8000:
+        raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
+    keygen_names = _principals(signers_file, signature)
+    if not keygen_names:
+        raise PermissionError("the signature is not from a key in the allowed signers file")
+    signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest), signature)
+    if signer is None:
+        raise PermissionError("the signature does not match this decision on this proposal")
+    return signer
+
+
+def _principals(signers_file: str, signature: str) -> list[str]:
+    with tempfile.TemporaryDirectory() as d:
+        sig = os.path.join(d, "message.sig")
+        with open(sig, "w", encoding="ascii") as f:
+            f.write(signature)
+        found = subprocess.run([_ssh_keygen(), "-Y", "find-principals", "-f", signers_file, "-s", sig],  # noqa: S603
+                               capture_output=True, text=True, timeout=20)
+        names = [n for n in found.stdout.split() if n]
+        return names if found.returncode == 0 and len(names) == 1 else []
 
 
 class SqliteReviewerTracker(SqliteAgentTracker):
