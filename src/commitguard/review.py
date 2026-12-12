@@ -28,6 +28,9 @@ class SqliteReviewerTracker(SqliteAgentTracker):
     _COLUMNS = {"owner": "owner", "due_date": "due_date", "status": "status", "title": "title"}
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
+        if "comment" in changes:
+            self.comment(issue_id, changes["comment"], f"approved-by:{reviewer}")
+            return
         cols = [c for c in changes if c in self._COLUMNS]
         if not cols:
             return
@@ -50,6 +53,9 @@ class GitHubReviewerTracker(GitHubAgentTracker):
         return me.get("login")
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
+        if "comment" in changes:
+            self.comment(issue_id, changes["comment"], f"held, approved by {reviewer}")
+            return
         owner, repo, num = parse_issue_id(issue_id)
         self._check_repo(owner, repo)
         raw = self._http.request("GET", f"/repos/{owner}/{repo}/issues/{num}")
@@ -199,7 +205,9 @@ class ReviewerClient:
             raise ValueError("only proposals stuck in 'applying' can be reconciled")
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
-        applied = all(current.get(f) == v or (f == "status" and v in ("done", "closed")
+        posted = [str(c.get("body", "")) for c in current.get("comments", [])]
+        applied = all(any(v[:200] in b for b in posted) if f == "comment" else
+                      current.get(f) == v or (f == "status" and v in ("done", "closed")
                                               and current.get(f) in ("done", "closed"))
                       for f, v in changes.items())
         with self._conn:
@@ -251,6 +259,9 @@ class JiraReviewerTracker(JiraAgentTracker):
         return str(pick[0]["id"])
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
+        if "comment" in changes:
+            self.comment(issue_id, changes["comment"], f"held, approved by {reviewer}")
+            return
         key = self._check(issue_id)
         # Find the transition first, so an impossible status fails before anything is written.
         transition = self._transition_for(key, changes["status"]) if "status" in changes else None

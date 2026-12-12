@@ -22,7 +22,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from .trackers import STATUSES, AgentTracker
+from .trackers import PUBLIC, STATUSES, AgentTracker
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS issues (
@@ -160,15 +160,28 @@ class AgentClient:
         self._conn = conn
         self._tracker = tracker
         self.agent_id = agent_id
+        # Leak guard: every place this session has read from. A comment may go out directly
+        # only if all of it was public or came from the place the comment is going to.
+        self.read_from: set[str] = set()
+
+    def _audience(self, issue_id: str) -> str:
+        fn = getattr(self._tracker, "audience", None)
+        return fn(issue_id) if fn else PUBLIC
 
     def search(self, query: str = "", status: str | None = None, limit: int = 20) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
         query = _clean(query or "", "query", 200)
-        return self._tracker.search(query, status, max(1, min(int(limit), 50)))
+        results = self._tracker.search(query, status, max(1, min(int(limit), 50)))
+        for r in results:
+            self.read_from.add(self._audience(r["id"]))
+        return results
 
     def get(self, issue_id: str) -> dict | None:
-        return self._tracker.get(_clean(issue_id, "issue_id", 220))
+        issue = self._tracker.get(_clean(issue_id, "issue_id", 220))
+        if issue is not None:
+            self.read_from.add(self._audience(issue["id"]))
+        return issue
 
     def _require(self, issue_id: str) -> dict:
         issue = self.get(issue_id)
@@ -179,6 +192,10 @@ class AgentClient:
     def comment(self, issue_id: str, body: str, run_id: str) -> dict:
         body = prepare_comment(body)
         issue = self._require(issue_id)
+        target = self._audience(issue["id"])
+        sources = sorted(a for a in self.read_from if a not in (PUBLIC, target))
+        if sources:
+            return self._hold_comment(issue["id"], body, target, sources, run_id)
         result = self._tracker.comment(issue["id"], body, self.agent_id)
         audit(self._conn, f"agent:{self.agent_id}", "comment", {"issue": issue["id"], "run": run_id, **result})
         self._conn.commit()
@@ -221,6 +238,37 @@ class AgentClient:
             raise
         return {"proposal_id": pid, "issue_id": key, "state": "pending", "expires_in_days": PROPOSAL_TTL_DAYS,
                 "note": "Queued for human review. Nothing on the issue has changed."}
+
+    def _hold_comment(self, key: str, body: str, target: str, sources: list[str], run_id: str) -> dict:
+        """The leak guard: this run has read from a more private place than where the comment
+        is going, so the comment waits in the review queue instead of being posted."""
+        pid = f"p_{uuid.uuid4().hex[:10]}"
+        where = "a public place" if target == PUBLIC else target
+        rationale = (f"Held by the leak guard: this run read from {', '.join(sources)}, "
+                     f"and the comment would be visible in {where}.")
+        self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            pending = self._conn.execute(
+                "SELECT COUNT(*) FROM proposals WHERE issue_id = ? AND state IN ('pending', 'applying')", (key,)
+            ).fetchone()[0]
+            if pending >= MAX_PENDING_PER_ISSUE:
+                raise ValueError(f"issue {key} already has {pending} pending proposals; wait for review")
+            self._conn.execute(
+                "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
+                " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (pid, key, self.agent_id, run_id, json.dumps({"comment": body}), "{}", rationale,
+                 json.dumps(sources), now(),
+                 (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds")),
+            )
+            audit(self._conn, f"agent:{self.agent_id}", "comment_held",
+                  {"issue": key, "proposal": pid, "run": run_id, "read_from": sources, "target": target})
+            self._conn.commit()
+        except BaseException:
+            self._conn.rollback()
+            raise
+        return {"state": "held", "proposal_id": pid, "issue_id": key,
+                "note": rationale + " A person must approve it before it is posted. Nothing was posted."}
 
     def my_proposals(self, state: str | None = None) -> list[dict]:
         sql = "SELECT id, issue_id, changes, state, created_at, expires_at FROM proposals WHERE agent_id = ?"

@@ -183,6 +183,11 @@ class JiraAgentTracker:
             raise PermissionError(f"Jira project {project} is not in this server's project allowlist")
         return f"{project}-{num}"
 
+    def audience(self, issue_id: str) -> str:
+        """Jira projects are never treated as public: who can read one is set in Jira."""
+        project, _ = parse_jira_key(self._check(issue_id))
+        return f"jira:{urllib.parse.urlsplit(self._site).hostname}/{project}"
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
@@ -259,6 +264,9 @@ class RoutedAgentTracker:
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
+
+    def audience(self, issue_id: str) -> str:
+        return self._pick(issue_id).audience(issue_id)
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         return self._pick(issue_id).comment(issue_id, body, agent_id)

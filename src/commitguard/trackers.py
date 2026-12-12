@@ -25,7 +25,14 @@ from typing import Any, Protocol
 STATUSES = ("open", "in_progress", "blocked", "done", "closed")
 
 
+PUBLIC = "public"
+
+
 class AgentTracker(Protocol):
+    """``audience`` (optional) names who can read an issue: ``"public"``, or a label for a
+    private place (a private repo, a Jira project). The leak guard uses it; a tracker
+    without it is treated as public."""
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]: ...
     def get(self, issue_id: str) -> dict | None: ...
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict: ...
@@ -61,6 +68,10 @@ class SqliteAgentTracker:
         issue["comments"] = [dict(c) for c in self._conn.execute(
             "SELECT author, body, created_at FROM comments WHERE issue_id = ? ORDER BY created_at", (issue["id"],))]
         return issue
+
+    def audience(self, issue_id: str) -> str:
+        row = self._conn.execute("SELECT visibility FROM issues WHERE id = ?", (issue_id.strip(),)).fetchone()
+        return PUBLIC if row is None or row[0] == "public" else f"local:{issue_id.strip()}"
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         cid = f"c_{uuid.uuid4().hex[:10]}"
@@ -160,6 +171,7 @@ class GitHubHTTP:
 
 
 AGENT_ALLOW = [
+    ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}", re.ASCII)),
     ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
     ("GET", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+/comments", re.ASCII)),
     ("GET", re.compile(r"/search/issues")),
@@ -204,6 +216,25 @@ class GitHubAgentTracker:
             if not re.fullmatch(rf"{_NAME}/{_NAME}", r, re.ASCII):
                 raise ValueError(f"invalid repository in allowlist: {r}")
         self._http = http_cls(token, AGENT_ALLOW)
+        self._visibility: dict[str, str] = {}
+
+    def repo_audience(self, owner: str, repo: str) -> str:
+        """``public`` only when GitHub says the repo is public; anything else, including
+        an error or no answer, counts as private (fail closed)."""
+        name = f"{owner}/{repo}".lower()
+        if name not in self._visibility:
+            try:
+                meta = self._http.request("GET", f"/repos/{owner}/{repo}") or {}
+            except (RuntimeError, PermissionError):
+                meta = {}
+            public = meta.get("private") is False and meta.get("visibility", "public") == "public"
+            self._visibility[name] = PUBLIC if public else f"github:{name}"
+        return self._visibility[name]
+
+    def audience(self, issue_id: str) -> str:
+        owner, repo, _ = parse_issue_id(issue_id)
+        self._check_repo(owner, repo)
+        return self.repo_audience(owner, repo)
 
     def _check_repo(self, owner: str, repo: str) -> None:
         if f"{owner}/{repo}".lower() not in self._repos:
