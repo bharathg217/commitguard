@@ -33,6 +33,8 @@ def main() -> None:
     p.add_argument("--db", default=os.environ.get("COMMITGUARD_DB", "commitguard.db"))
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("seed")
+    k = sub.add_parser("new-agent-key", help="make a key for one agent of a shared HTTP server")
+    k.add_argument("agent_name")
     sub.add_parser("review")
     for name in ("approve", "reject", "reconcile"):
         s = sub.add_parser(name)
@@ -62,6 +64,18 @@ def main() -> None:
                                        os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","))
         return RoutedReviewerTracker(github=github, jira=jira)
 
+    if args.cmd == "new-agent-key":
+        import hashlib
+        import re
+        import secrets
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", args.agent_name):
+            raise SystemExit("agent names use letters, digits, '.', '_' and '-'")
+        key = "cgk_" + secrets.token_urlsafe(32)
+        print(f"Agent key for {args.agent_name} (shown once; put it in that agent's MCP client config as\n"
+              f"the header  Authorization: Bearer <key>):\n\n  {key}\n\n"
+              "Add this to the server's COMMITGUARD_AGENT_KEYS (comma-separated; only the hash is stored):\n\n"
+              f"  {args.agent_name}={hashlib.sha256(key.encode()).hexdigest()}")
+        return
     if args.cmd == "seed":
         seed(conn)
         print(f"Seeded {len(DEMO_ISSUES)} issues into {args.db}")

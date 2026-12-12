@@ -57,6 +57,7 @@ ENV COMMITGUARD_TRANSPORT=streamable-http \
     COMMITGUARD_SEED_DEMO=0 \
     COMMITGUARD_DB=/data/commitguard.db \
     COMMITGUARD_RUNLOG=- \
+    HOST=0.0.0.0 \
     PORT=8080
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
