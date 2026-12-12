@@ -20,7 +20,7 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .trackers import STATUSES, _NoRedirect
+from .trackers import STATUSES, ApplyUncertain, _NoRedirect
 
 JIRA_KEY = re.compile(r"^(?P<project>[A-Z][A-Z0-9_]{0,9})-(?P<num>[1-9][0-9]{0,9})$", re.ASCII)
 _PROJECT = re.compile(r"^[A-Z][A-Z0-9_]{0,9}$", re.ASCII)
@@ -86,6 +86,8 @@ class JiraHTTP:
             except urllib.error.HTTPError as e:
                 if 300 <= e.code < 400:
                     raise PermissionError(f"Jira redirected {method} {bare} (issue moved?); not followed") from None
+                if e.code >= 500 and method != "GET":
+                    raise ApplyUncertain(f"Jira API {e.code} on {method} {bare}; the write may have landed") from None
                 retry = e.headers.get("Retry-After") if e.headers else None
                 if e.code == 429 and retry and attempt == 0:
                     time.sleep(min(int(retry), 30))
@@ -93,6 +95,10 @@ class JiraHTTP:
                 if e.code == 404:
                     return None
                 raise RuntimeError(f"Jira API {e.code} on {method} {bare}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if method == "GET":
+                    raise RuntimeError(f"Jira unreachable on {method} {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"no answer from Jira on {method} {bare}; the write may have landed") from None
         raise RuntimeError("Jira API rate limited; try again later")
 
 

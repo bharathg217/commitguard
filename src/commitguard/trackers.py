@@ -26,6 +26,13 @@ STATUSES = ("open", "in_progress", "blocked", "done", "closed")
 
 
 PUBLIC = "public"
+VISIBILITY_TTL_SECONDS = 300
+
+
+class ApplyUncertain(RuntimeError):
+    """A write may or may not have reached the tracker (timeout, connection drop, or a
+    later step of a multi-step apply failed). The proposal must not go back to pending:
+    it stays 'applying' until `commitguard reconcile` checks the tracker."""
 
 
 class AgentTracker(Protocol):
@@ -160,6 +167,8 @@ class GitHubHTTP:
                 if 300 <= e.code < 400:
                     raise PermissionError(
                         f"GitHub redirected {method} {bare} (issue moved or repo renamed); not followed") from None
+                if e.code >= 500 and method != "GET":
+                    raise ApplyUncertain(f"GitHub API {e.code} on {method} {bare}; the write may have landed") from None
                 retry = e.headers.get("Retry-After") if e.headers else None
                 if e.code in (403, 429) and retry and attempt == 0:
                     time.sleep(min(int(retry), 30))
@@ -167,6 +176,10 @@ class GitHubHTTP:
                 if e.code == 404:
                     return None
                 raise RuntimeError(f"GitHub API {e.code} on {method} {bare}") from None
+            except (urllib.error.URLError, TimeoutError, OSError) as e:
+                if method == "GET":
+                    raise RuntimeError(f"GitHub unreachable on {method} {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"no answer from GitHub on {method} {bare}; the write may have landed") from None
         raise RuntimeError("GitHub API rate limited; try again later")
 
 
@@ -216,20 +229,23 @@ class GitHubAgentTracker:
             if not re.fullmatch(rf"{_NAME}/{_NAME}", r, re.ASCII):
                 raise ValueError(f"invalid repository in allowlist: {r}")
         self._http = http_cls(token, AGENT_ALLOW)
-        self._visibility: dict[str, str] = {}
+        self._visibility: dict[str, tuple[float, str]] = {}
 
     def repo_audience(self, owner: str, repo: str) -> str:
         """``public`` only when GitHub says the repo is public; anything else, including
         an error or no answer, counts as private (fail closed)."""
         name = f"{owner}/{repo}".lower()
-        if name not in self._visibility:
-            try:
-                meta = self._http.request("GET", f"/repos/{owner}/{repo}") or {}
-            except (RuntimeError, PermissionError):
-                meta = {}
-            public = meta.get("private") is False and meta.get("visibility", "public") == "public"
-            self._visibility[name] = PUBLIC if public else f"github:{name}"
-        return self._visibility[name]
+        cached = self._visibility.get(name)
+        if cached and time.monotonic() - cached[0] < VISIBILITY_TTL_SECONDS:
+            return cached[1]
+        try:
+            meta = self._http.request("GET", f"/repos/{owner}/{repo}") or {}
+        except (RuntimeError, PermissionError):
+            meta = {}
+        public = meta.get("private") is False and meta.get("visibility", "public") == "public"
+        label = PUBLIC if public else f"github:{name}"
+        self._visibility[name] = (time.monotonic(), label)
+        return label
 
     def audience(self, issue_id: str) -> str:
         owner, repo, _ = parse_issue_id(issue_id)

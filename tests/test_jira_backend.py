@@ -133,15 +133,15 @@ def test_site_url_must_be_https_site_root():
     JiraHTTP("http://127.0.0.1:9", "e", "t", [])
 
 
-def test_reviewer_applies_fields_then_transition(tmp_path):
+def test_reviewer_applies_transition_then_fields(tmp_path):
     jira_agent(tmp_path).propose("ENG-7", {"status": "done", "owner": "", "due_date": "2026-12-24"},
                                  "fixed", ["ENG-8"], "run1")
     r = reviewer(tmp_path)
     assert r.reviewer == "Bharath <999>" and r.verified
     r.approve(r.pending()[0]["id"])
     writes = [s for s in FakeJira.sent if s[0] in ("PUT", "POST")]
-    assert writes[0] == ("PUT", "/rest/api/3/issue/ENG-7", {"fields": {"duedate": "2026-12-24", "assignee": None}})
-    assert writes[1] == ("POST", "/rest/api/3/issue/ENG-7/transitions", {"transition": {"id": "31"}})
+    assert writes[0] == ("POST", "/rest/api/3/issue/ENG-7/transitions", {"transition": {"id": "31"}})
+    assert writes[1] == ("PUT", "/rest/api/3/issue/ENG-7", {"fields": {"duedate": "2026-12-24", "assignee": None}})
 
 
 def test_impossible_transition_writes_nothing(tmp_path):
@@ -233,3 +233,47 @@ def test_cli_builds_routed_reviewer_for_both(monkeypatch, tmp_path, capsys):
         cli.main()
     assert isinstance(seen["tracker"], RoutedReviewerTracker)
     assert "refused: stop here" in capsys.readouterr().err
+
+
+class FlakyJira(FakeJira):
+    """Transition succeeds, then the field update fails (a timeout or a 500)."""
+
+    def request(self, method, path, body=None):
+        if method == "PUT":
+            FakeJira.sent.append((method, path, body))
+            from commitguard.trackers import ApplyUncertain
+            raise ApplyUncertain("no answer from Jira on PUT")
+        return super().request(method, path, body)
+
+
+def test_half_applied_change_stays_applying_and_reconcile_reports_partial(tmp_path):
+    jira_agent(tmp_path).propose("ENG-7", {"status": "done", "due_date": "2026-12-24"}, "fixed", ["e"], "r1")
+    t = JiraReviewerTracker(BASE, "me@acme.dev", "tok", ["ENG"], http_cls=FlakyJira)
+    r = ReviewerClient(connect(tmp_path / "q.db"), t, "x")
+    pid = r.pending()[0]["id"]
+    with pytest.raises(ValueError, match="reconcile"):
+        r.approve(pid)
+    assert r.pending()[0]["state"] == "applying"  # never released: a second approve can't double-apply
+    with pytest.raises(ValueError, match="not pending"):
+        r.approve(pid)
+    FakeJira.state["issue"] = issue(status="Done", cat="done")  # the transition landed, the due date did not
+    res = r.reconcile(pid)
+    assert res["state"] == "applying" and res["partial"] == {"status": True, "due_date": False}
+
+
+def test_jira_network_errors_are_classified(monkeypatch):
+    import urllib.error
+
+    from commitguard import jira as jmod
+    from commitguard.trackers import ApplyUncertain
+
+    def boom(*a, **k):
+        raise urllib.error.URLError("timed out")
+
+    monkeypatch.setattr(jmod._OPENER, "open", boom)
+    http = jmod.JiraHTTP("https://acme.atlassian.net", "e", "t", JiraReviewerTracker(
+        BASE, "e", "t", ["ENG"])._http._allow)
+    with pytest.raises(RuntimeError, match="unreachable"):
+        http.request("GET", "/rest/api/3/issue/ENG-7")
+    with pytest.raises(ApplyUncertain):
+        http.request("PUT", "/rest/api/3/issue/ENG-7", {"fields": {}})

@@ -13,7 +13,16 @@ import sqlite3
 from typing import Any
 
 from .store import audit, now
-from .trackers import _NAME, AGENT_ALLOW, GitHubAgentTracker, GitHubHTTP, SqliteAgentTracker, _now, parse_issue_id
+from .trackers import (
+    _NAME,
+    AGENT_ALLOW,
+    ApplyUncertain,
+    GitHubAgentTracker,
+    GitHubHTTP,
+    SqliteAgentTracker,
+    _now,
+    parse_issue_id,
+)
 
 REVIEWER_ALLOW = AGENT_ALLOW + [
     ("PATCH", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
@@ -172,6 +181,14 @@ class ReviewerClient:
                 self._tracker.apply(row["issue_id"], changes, self.reviewer)
                 with self._conn:
                     self._finalize(proposal_id, row, changes)
+        except ApplyUncertain as exc:
+            # Something may have been written. Releasing to pending would let a second
+            # approval apply it twice (or trip the drift check forever), so it stays
+            # 'applying' until reconcile compares the tracker with the change.
+            with self._conn:
+                audit(self._conn, self.reviewer, "apply_uncertain", {"proposal": proposal_id, "reason": str(exc)})
+            raise ValueError(f"{exc}. The proposal stays 'applying'; "
+                             f"run: commitguard reconcile {proposal_id}") from None
         except Exception as exc:
             if self._conn.execute("SELECT state FROM proposals WHERE id = ?",
                                   (proposal_id,)).fetchone()[0] == "applying":
@@ -206,10 +223,18 @@ class ReviewerClient:
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
         posted = [str(c.get("body", "")) for c in current.get("comments", [])]
-        applied = all(any(v[:200] in b for b in posted) if f == "comment" else
+        landed = {f: (any(v[:200] in b for b in posted) if f == "comment" else
                       current.get(f) == v or (f == "status" and v in ("done", "closed")
-                                              and current.get(f) in ("done", "closed"))
-                      for f, v in changes.items())
+                                              and current.get(f) in ("done", "closed")))
+                  for f, v in changes.items()}
+        applied = all(landed.values())
+        if any(landed.values()) and not applied:
+            # Half applied: neither "approved" nor "pending" is true. Leave it for a person.
+            with self._conn:
+                audit(self._conn, self.reviewer, "reconciled",
+                      {"proposal": proposal_id, "result": "partial", "landed": landed})
+            return {"proposal_id": proposal_id, "state": "applying", "partial": landed,
+                    "note": "Part of this change reached the tracker. Finish or revert it by hand, then reject."}
         with self._conn:
             if applied:
                 self._finalize(proposal_id, row, changes)
@@ -272,10 +297,18 @@ class JiraReviewerTracker(JiraAgentTracker):
             fields["duedate"] = changes["due_date"]
         if "owner" in changes:
             fields["assignee"] = {"accountId": changes["owner"]} if changes["owner"] else None
-        if fields:
-            self._http.request("PUT", f"{_API}/issue/{key}", {"fields": fields})
+        # Status first: a workflow can refuse a transition (validators, required screen
+        # fields), and if it does, nothing has been written yet.
         if transition:
             self._http.request("POST", f"{_API}/issue/{key}/transitions", {"transition": {"id": transition}})
+        if fields:
+            try:
+                self._http.request("PUT", f"{_API}/issue/{key}", {"fields": fields})
+            except Exception as exc:
+                if transition:
+                    raise ApplyUncertain(f"status changed on {key} but the field update failed "
+                                         f"({type(exc).__name__}); run reconcile") from None
+                raise
 
 
 class RoutedReviewerTracker:

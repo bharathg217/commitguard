@@ -155,3 +155,34 @@ def test_local_demo_tracker_applies_a_held_comment(tmp_path):
     r = ReviewerClient(conn, SqliteReviewerTracker(conn), "priya")
     r.approve(r.pending()[0]["id"])
     assert any(c["body"] == "note" for c in a.get("ENG-101")["comments"])
+
+
+def test_visibility_is_rechecked_after_the_ttl(tmp_path, monkeypatch):
+    from commitguard import trackers
+    t = GitHubAgentTracker("t", ["acme/app"], http_cls=FakeGH)
+    assert t.repo_audience("acme", "app") == "public"
+    VISIBILITY["acme/app"] = True  # the repo was made private
+    try:
+        assert t.repo_audience("acme", "app") == "public"  # cached
+        clock = trackers.time.monotonic() + trackers.VISIBILITY_TTL_SECONDS + 1
+        monkeypatch.setattr(trackers.time, "monotonic", lambda: clock)
+        assert t.repo_audience("acme", "app") == "github:acme/app"
+    finally:
+        VISIBILITY["acme/app"] = False
+
+
+def test_github_network_errors_are_classified(monkeypatch):
+    import urllib.error
+
+    from commitguard import trackers
+    from commitguard.review import REVIEWER_ALLOW
+
+    def boom(*a, **k):
+        raise urllib.error.URLError("reset")
+
+    monkeypatch.setattr(trackers._OPENER, "open", boom)
+    http = trackers.GitHubHTTP("t", REVIEWER_ALLOW)
+    with pytest.raises(RuntimeError, match="unreachable"):
+        http.request("GET", "/repos/acme/app/issues/1")
+    with pytest.raises(trackers.ApplyUncertain):
+        http.request("PATCH", "/repos/acme/app/issues/1", {"title": "x"})
