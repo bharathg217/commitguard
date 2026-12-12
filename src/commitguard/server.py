@@ -13,6 +13,7 @@ import contextvars
 import hashlib
 import hmac
 import os
+import re
 import threading
 import uuid
 from collections.abc import Iterator
@@ -75,7 +76,8 @@ def agent_keys_from_env() -> dict[str, str]:
             continue
         name, sep, digest = item.strip().partition("=")
         digest = digest.strip().lower()
-        if not sep or not name.strip() or len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        if not sep or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name.strip()) or len(digest) != 64 \
+                or any(c not in "0123456789abcdef" for c in digest):
             raise ValueError("COMMITGUARD_AGENT_KEYS entries look like name=<64 hex characters>")
         keys[digest] = name.strip()
     return keys

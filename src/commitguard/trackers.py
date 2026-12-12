@@ -206,6 +206,9 @@ def sanitize_search_text(query: str) -> str:
     return " ".join(q.split())[:200]
 
 
+MAX_BACKTICK_RUN = 64  # far below cmark-gfm's 255-character fence-length limit
+
+
 def inert_markdown(body: str, agent_id: str) -> str:
     """Agent text posted to GitHub as a code block it can't close: GitHub renders nothing
     inside (no links, images, HTML, mentions, autolinks or reference definitions), so a
@@ -213,8 +216,13 @@ def inert_markdown(body: str, agent_id: str) -> str:
     longer than any run of backticks in the text, which is what CommonMark requires to
     close it."""
     longest = max((len(r) for r in re.findall(r"`+", body)), default=0)
+    if longest >= MAX_BACKTICK_RUN:
+        # cmark-gfm (GitHub's parser) caps a fence's length at 255, so a long enough run could
+        # close any fence. prepare_comment refuses these; this guards anything older.
+        raise ValueError(f"comment has a run of {longest} backticks; at most {MAX_BACKTICK_RUN - 1} are allowed")
     fence = "`" * max(3, longest + 1)
-    return f"{fence}text\n{body}\n{fence}\n\n<sub>Posted by agent `{agent_id}` via CommitGuard</sub>"
+    name = re.sub(r"[^A-Za-z0-9._()\- ]", "", agent_id)[:80]
+    return f"{fence}text\n{body}\n{fence}\n\n<sub>Posted by agent `{name}` via CommitGuard</sub>"
 
 
 def fingerprint(*parts: Any) -> str:

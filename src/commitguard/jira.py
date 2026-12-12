@@ -154,6 +154,14 @@ def adf_doc(*paragraphs: str) -> dict:
         {"type": "paragraph", "content": [{"type": "text", "text": p}]} for p in paragraphs if p]}
 
 
+def adf_agent_comment(body: str, footer: str) -> dict:
+    """Agent text as an ADF code block (Jira renders it as code: no smart links or
+    linkified keys), then a plain footer."""
+    return {"type": "doc", "version": 1, "content": [
+        {"type": "codeBlock", "content": [{"type": "text", "text": body}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": footer}]}]}
+
+
 _FIELDS = "summary,assignee,duedate,status,project,security"
 
 
@@ -264,7 +272,7 @@ class JiraAgentTracker:
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         key = self._check(issue_id)
         res = self._http.request("POST", f"{_API}/issue/{key}/comment",
-                                 {"body": adf_doc(body, f"Posted by agent {agent_id} via CommitGuard")})
+                                 {"body": adf_agent_comment(body, f"Posted by agent {agent_id} via CommitGuard")})
         if not res or "id" not in res:
             raise RuntimeError("Jira did not confirm the comment")
         return {"comment_id": str(res["id"]), "issue_id": key, "url": f"{self._site}/browse/{key}"}

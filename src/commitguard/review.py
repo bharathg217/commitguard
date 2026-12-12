@@ -7,6 +7,7 @@ audited together: if applying to the tracker fails, the proposal stays pending.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -104,9 +105,43 @@ def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -
     return f"t={signed_at}\n" + sign_bytes(decision_message(decision, proposal_id, digest, signed_at), key_path)
 
 
+def _signature_key(signature: str) -> bytes | None:
+    """The public key blob inside an armoured SSH signature (SSHSIG format), or None."""
+    try:
+        body = signature.split("-----BEGIN SSH SIGNATURE-----", 1)[1].split("-----END SSH SIGNATURE-----", 1)[0]
+        blob = base64.b64decode("".join(body.split()), validate=True)
+        if not blob.startswith(b"SSHSIG"):
+            return None
+        size = int.from_bytes(blob[10:14], "big")
+        return blob[14:14 + size] if 0 < size < 4096 else None
+    except (IndexError, ValueError):
+        return None
+
+
+def _listed_keys(signers_file: str) -> set[bytes]:
+    keys: set[bytes] = set()
+    try:
+        lines = open(signers_file, encoding="utf-8").read().splitlines()  # noqa: SIM115
+    except OSError:
+        return keys
+    for line in lines:
+        for token in line.split():
+            try:
+                raw = base64.b64decode(token, validate=True)
+            except ValueError:
+                continue
+            if len(raw) > 11 and raw[4:8] in (b"ssh-", b"ecds", b"sk-s", b"sk-e"):
+                keys.add(raw)
+    return keys
+
+
 def verify_signed(signers_file: str, message: bytes, signature: str) -> str | None:
-    """The allowed_signers name whose key signed ``message``, or None."""
+    """The allowed_signers name whose key signed ``message``, or None. A signature whose key
+    isn't listed is refused before ssh-keygen starts, so junk can't queue up checks."""
     if not signature or "BEGIN SSH SIGNATURE" not in signature or len(signature) > 8000:
+        return None
+    key = _signature_key(signature)
+    if key is None or key not in _listed_keys(signers_file):
         return None
     keygen = _ssh_keygen()
     with tempfile.TemporaryDirectory() as d:
@@ -132,7 +167,8 @@ def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: 
     age = time.time() - signed_at
     if age > DECISION_LIFETIME_SECONDS or age < -60:
         raise PermissionError("this signed decision has expired (they last 15 minutes); sign it again")
-    if not _principals(signers_file, armored):
+    key = _signature_key(armored)
+    if key is None or key not in _listed_keys(signers_file) or not _principals(signers_file, armored):
         raise PermissionError("the signature is not from a key in the allowed signers file")
     signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest, signed_at), armored)
     if signer is None:
@@ -268,8 +304,9 @@ class ReviewerClient:
         signer = verify_decision(self.signers, decision, row["id"], proposal_digest(row), signature or "")
         self.reviewer, self.verified = f"{signer} (signed)", True
 
-    def pending(self) -> list[dict]:
-        self.expire_stale()
+    def pending(self, expire: bool = True) -> list[dict]:
+        if expire:
+            self.expire_stale()
         raw = list(self._conn.execute(
             "SELECT * FROM proposals WHERE state IN ('pending', 'applying') ORDER BY created_at"))
         rows = [dict(r, digest=proposal_digest(r)) for r in raw]

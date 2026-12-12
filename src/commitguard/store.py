@@ -132,7 +132,8 @@ _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
 # An address someone could visit: after a private read, a comment carrying one is held,
 # even though GitHub shows agent text as inert code (a person or a bot could still follow it).
 # Checked on the text with HTML entities decoded.
-_LINK = re.compile(r"[a-z][a-z0-9+.\-]*://|(?:^|[\s(<\[\"'])//\S|\bwww\.|\bmailto:|\bdata:", re.IGNORECASE)
+_LINK = re.compile(r"[a-z][a-z0-9+.\-]*:[/\\]|(?:^|[\s(<\[\"'])(?://|\\\\)\S|\bwww\.|"
+                   r"\b(?:mailto|data|javascript|tel|https?):|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.IGNORECASE)
 _BARE_EMAIL = re.compile(r"[^\s@]+@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]+")
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
                     r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
@@ -190,6 +191,8 @@ def prepare_comment(body: str) -> str:
     if not body:
         raise ValueError("comment body is empty")
     folded = unicodedata.normalize("NFKC", body)  # fullwidth "／close" -> "/close"
+    if re.search(r"`{64,}", folded):
+        raise ValueError("comments can't contain 64 or more backticks in a row")
     if _SLASH_COMMAND.search(folded):
         raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
                          "rephrase it")

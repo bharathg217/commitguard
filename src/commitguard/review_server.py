@@ -131,7 +131,8 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         if method == "GET" and path == "/healthz":
             return await respond(send, 200, {"ok": True})
         if method == "GET" and path == "/proposals":
-            rows = lister().pending()
+            # Read-only and off the event loop: a busy database can't stall the server.
+            rows = await asyncio.to_thread(lambda: lister().pending(expire=False))
             if headers.get("x-commitguard-signature") and await checked(signed_listing, headers):
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
