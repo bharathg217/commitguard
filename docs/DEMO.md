@@ -62,4 +62,4 @@ make demo-verify VERSION=0.2.0
 
 - **Why not just a gateway with approvals?** Gateways approve per tool call and block the agent while they wait. CommitGuard is field-level (comment yes, assign no) and the agent keeps working while a proposal waits. They combine well.
 - **What does it cost to run?** Nothing: MIT-licensed, self-hosted, and the hosted demo fits the Cloud Run free tier.
-- **What's next?** A Postgres queue for multi-instance hosting, Linear and Jira adapters, and a hosted edition for student teams.
+- **What's next?** A Postgres queue for multi-instance hosting, self-hosted GitHub Enterprise Server and Jira Data Center, Linear, and a planned hosted CommitGuard for Teams for organisations that don't want to run a server (the safety features stay free and open source).
