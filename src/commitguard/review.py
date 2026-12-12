@@ -31,7 +31,10 @@ from .trackers import (
     GitHubHTTP,
     SqliteAgentTracker,
     _now,
+    _repo_allowlist,
+    parse_github_api_url,
     parse_issue_id,
+    principal_realm,
 )
 
 REVIEWER_ALLOW = AGENT_ALLOW + [
@@ -380,11 +383,10 @@ class SqliteReviewerTracker(SqliteAgentTracker):
 
 
 class GitHubReviewerTracker(GitHubAgentTracker):
-    def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP):
-        self._repos = {r.strip().lower() for r in repos if r.strip()}
-        if not self._repos:
-            raise ValueError("set COMMITGUARD_GITHUB_REPOS")
-        self._http = http_cls(token, REVIEWER_ALLOW)
+    def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP, api_url: str | None = None):
+        self._repos = _repo_allowlist(repos)
+        self._site = parse_github_api_url(api_url)
+        self._http = http_cls(token, REVIEWER_ALLOW, base=self._site.api)
         self._visibility = {}
 
     def identity(self) -> str | None:
@@ -606,6 +608,22 @@ class ReviewerClient:
                                   f"{proposal_id} (with --allow-leak for a new title)")
         return self._approve_row(proposal_id, pre, allow_leak=False)
 
+    def _check_same_tracker(self, row: Any) -> None:
+        """The issue id doesn't name its host (acme/app#1 exists on github.com and on any
+        GitHub Enterprise Server), so the agent's account says where it was filed. A
+        reviewer set up for another host or site must never apply it, or reconcile it, there."""
+        if not self.principals:
+            return  # the local demo tracker has no accounts
+        from .jira import is_jira_key
+        family = "jira" if is_jira_key(row["issue_id"]) else "github"
+        agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
+        filed = {principal_realm(p) for p in agent_principals if principal_realm(p).split("@")[0] == family}
+        here = {principal_realm(p) for p in self.principals if principal_realm(p).split("@")[0] == family}
+        if filed != here:
+            raise PermissionError(
+                f"this proposal was filed on {', '.join(sorted(filed)) or 'another tracker'}, but this reviewer "
+                f"is set up for {', '.join(sorted(here)) or 'no tracker of that kind'}; nothing was changed")
+
     def _self_approval_refused(self) -> str:
         if self.passkey is not None:
             return ("the agent and the reviewer use the same tracker account, and a passkey confirmation doesn't "
@@ -636,6 +654,11 @@ class ReviewerClient:
             self._release(proposal_id, "agent account unknown")
             raise PermissionError("this proposal doesn't record which account the agent used, so "
                                   "self-approval can't be ruled out; reject it and let the agent re-propose")
+        try:
+            self._check_same_tracker(row)
+        except PermissionError:
+            self._release(proposal_id, "tracker mismatch")
+            raise
         solo = None
         if agent_principals & self.principals:
             # Same tracker account. Allowed only when the signature shows a person acted (a
@@ -746,6 +769,7 @@ class ReviewerClient:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
         if row is None or row["state"] != "applying":
             raise ValueError("only proposals stuck in 'applying' can be reconciled")
+        self._check_same_tracker(row)  # never judge a proposal by an issue on another host
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
         posted = [str(c.get("body", "")) for c in current.get("comments", [])]
@@ -771,7 +795,16 @@ class ReviewerClient:
 
 
 # --------------------------------------------------------------------------- jira
-from .jira import _API, _KEY_PATH, JIRA_AGENT_ALLOW, JiraAgentTracker, JiraHTTP, jira_status  # noqa: E402
+from .jira import (  # noqa: E402
+    _API,
+    _DC_API,
+    _KEY_PATH,
+    JIRA_AGENT_ALLOW,
+    JIRA_DC_AGENT_ALLOW,
+    JiraAgentTracker,
+    JiraHTTP,
+    jira_status,
+)
 
 JIRA_REVIEWER_ALLOW = JIRA_AGENT_ALLOW + [
     ("PUT", re.compile(rf"{_API}/issue/{_KEY_PATH}", re.ASCII)),
@@ -780,23 +813,37 @@ JIRA_REVIEWER_ALLOW = JIRA_AGENT_ALLOW + [
     ("GET", re.compile(rf"{_API}/myself")),
 ]
 
+# Jira Data Center: the assignee goes through its own endpoint, which takes a user name
+# and documents that a null name unassigns (the edit screen may not include the field).
+JIRA_DC_REVIEWER_ALLOW = JIRA_DC_AGENT_ALLOW + [
+    ("PUT", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}", re.ASCII)),
+    ("PUT", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}/assignee", re.ASCII)),
+    ("GET", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}/transitions", re.ASCII)),
+    ("POST", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}/transitions", re.ASCII)),
+]
+
 _STATUS_CATEGORY = {"open": "new", "in_progress": "indeterminate", "done": "done", "closed": "done"}
 
 
 class JiraReviewerTracker(JiraAgentTracker):
-    def __init__(self, base: str, email: str, token: str, projects: list[str], http_cls=JiraHTTP):
-        super().__init__(base, email, token, projects, http_cls)
-        self._http = http_cls(base, email, token, JIRA_REVIEWER_ALLOW)
+    def __init__(self, base: str, email: str, token: str, projects: list[str], http_cls=JiraHTTP,
+                 flavor: str = "cloud"):
+        super().__init__(base, email, token, projects, http_cls, flavor=flavor)
+        self._http = self._make_http(http_cls, base, email, token,
+                                     JIRA_DC_REVIEWER_ALLOW if self._dc else JIRA_REVIEWER_ALLOW)
 
     def identity(self) -> str | None:
         """The reviewer is whoever owns the reviewer API token."""
-        me = self._http.request("GET", f"{_API}/myself") or {}
+        me = self._http.request("GET", f"{self._api}/myself") or {}
+        if self._dc:
+            ident = me.get("key") or me.get("name")
+            return f"{me.get('displayName') or 'jira-user'} <{ident}>" if ident else None
         if not me.get("accountId"):
             return None
         return f"{me.get('displayName') or 'jira-user'} <{me['accountId']}>"
 
     def _transition_for(self, key: str, target: str) -> str:
-        res = self._http.request("GET", f"{_API}/issue/{key}/transitions") or {}
+        res = self._http.request("GET", f"{self._api}/issue/{key}/transitions") or {}
         options = res.get("transitions", [])
         exact = [t for t in options if jira_status({"name": (t.get("to") or {}).get("name", "")}) == target]
         by_cat = [t for t in options
@@ -819,18 +866,24 @@ class JiraReviewerTracker(JiraAgentTracker):
             fields["summary"] = changes["title"]
         if "due_date" in changes:
             fields["duedate"] = changes["due_date"]
-        if "owner" in changes:
+        assign = "owner" in changes and self._dc
+        if "owner" in changes and not self._dc:
             fields["assignee"] = {"accountId": changes["owner"]} if changes["owner"] else None
         # Status first: a workflow can refuse a transition (validators, required screen
         # fields), and if it does, nothing has been written yet.
+        steps: list[tuple[str, str, dict]] = []
         if transition:
-            self._http.request("POST", f"{_API}/issue/{key}/transitions", {"transition": {"id": transition}})
+            steps.append(("POST", f"{self._api}/issue/{key}/transitions", {"transition": {"id": transition}}))
         if fields:
+            steps.append(("PUT", f"{self._api}/issue/{key}", {"fields": fields}))
+        if assign:
+            steps.append(("PUT", f"{self._api}/issue/{key}/assignee", {"name": changes["owner"] or None}))
+        for i, (method, path, body) in enumerate(steps):
             try:
-                self._http.request("PUT", f"{_API}/issue/{key}", {"fields": fields})
+                self._http.request(method, path, body)
             except Exception as exc:
-                if transition:
-                    raise ApplyUncertain(f"status changed on {key} but the field update failed "
+                if i > 0:
+                    raise ApplyUncertain(f"part of the change reached {key} but a later step failed "
                                          f"({type(exc).__name__}); run reconcile") from None
                 raise
 

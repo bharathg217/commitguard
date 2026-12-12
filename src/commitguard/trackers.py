@@ -6,7 +6,9 @@ which the MCP server never imports.
 
 Backends:
 * ``sqlite`` - a local demo tracker, for trying CommitGuard and for tests.
-* ``github`` - real GitHub Issues. Issue ids look like ``owner/repo#123``.
+* ``github`` - real GitHub Issues on github.com, GitHub Enterprise Cloud with data
+  residency (``api.SUBDOMAIN.ghe.com``) or GitHub Enterprise Server (``HOST/api/v3``),
+  chosen with ``COMMITGUARD_GITHUB_API_URL``. Issue ids look like ``owner/repo#123``.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -112,6 +115,84 @@ def canonical_issue_id(issue_id: str) -> str:
     owner, repo, num = parse_issue_id(issue_id)
     return f"{owner}/{repo}#{num}"
 
+DEFAULT_GITHUB_API = "https://api.github.com"
+# A DNS name: lowercase letters, digits and hyphens per label, at least two labels.
+_HOSTNAME = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$",
+                       re.ASCII)
+_URL_SAFE = re.compile(r"^[A-Za-z0-9.:/-]+$", re.ASCII)
+
+
+@dataclass(frozen=True)
+class GitHubSite:
+    """Where the GitHub API is, and how CommitGuard names that place.
+
+    ``kind`` is ``dotcom`` (github.com, including GitHub Enterprise Cloud on github.com),
+    ``ghe.com`` (GitHub Enterprise Cloud with data residency) or ``ghes`` (GitHub
+    Enterprise Server). ``host`` is the web host (``github.com``, ``acme.ghe.com``,
+    ``ghes.corp`` or ``ghes.corp:8443``): it goes into leak-guard audiences and account
+    names, so the same owner/repo on two hosts is never the same place or account."""
+
+    api: str
+    host: str
+    kind: str
+
+    @property
+    def dotcom(self) -> bool:
+        return self.kind == "dotcom"
+
+    def principal(self, login: str) -> str:
+        # github.com keeps the name older versions stored ("github:login"), so a proposal
+        # filed before an upgrade still matches the same reviewer account.
+        return f"github:{login}" if self.dotcom else f"github@{self.host}#{login}"
+
+
+def parse_github_api_url(value: str | None) -> GitHubSite:
+    """Validate COMMITGUARD_GITHUB_API_URL strictly. Accepted, and nothing else:
+
+    * ``https://api.github.com`` (the default)
+    * ``https://api.SUBDOMAIN.ghe.com`` (GitHub Enterprise Cloud with data residency)
+    * ``https://HOST[:PORT]/api/v3`` (GitHub Enterprise Server)
+
+    https only; no user name or password, query, fragment, percent-encoding, backslash or
+    extra path; the host must be a DNS name (no IP literals). The token is sent to this
+    URL, so a value that could mean two different hosts to two different parsers is refused."""
+    raw = (value or "").strip() or DEFAULT_GITHUB_API
+    if not _URL_SAFE.fullmatch(raw):
+        raise ValueError("COMMITGUARD_GITHUB_API_URL may contain only letters, digits and . : / - "
+                         "(no credentials, query, fragment, spaces or escapes)")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "https":
+        raise ValueError("COMMITGUARD_GITHUB_API_URL must start with https://")
+    if parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment:
+        raise ValueError("COMMITGUARD_GITHUB_API_URL can't carry credentials, a query or a fragment")
+    host = (parsed.hostname or "").lower()
+    if not _HOSTNAME.fullmatch(host):
+        raise ValueError("COMMITGUARD_GITHUB_API_URL needs a DNS host name (no IP addresses)")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("COMMITGUARD_GITHUB_API_URL has an invalid port") from None
+    if parsed.netloc.lower() not in (host, f"{host}:{port}"):
+        raise ValueError("COMMITGUARD_GITHUB_API_URL has an unexpected host part")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("COMMITGUARD_GITHUB_API_URL has an invalid port")
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    path = parsed.path.rstrip("/")
+    if host == "api.github.com":
+        if path or port not in (None, 443):
+            raise ValueError("for github.com use exactly https://api.github.com")
+        return GitHubSite(DEFAULT_GITHUB_API, "github.com", "dotcom")
+    if host == "github.com" or host.endswith(".github.com") or host.endswith(".githubusercontent.com"):
+        raise ValueError("for github.com use https://api.github.com")
+    if host.endswith(".ghe.com"):
+        m = re.fullmatch(r"api\.([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.ghe\.com", host)
+        if not m or path or port not in (None, 443):
+            raise ValueError("for GitHub Enterprise Cloud with data residency use https://api.SUBDOMAIN.ghe.com")
+        return GitHubSite(f"https://{host}", f"{m[1]}.ghe.com", "ghe.com")
+    if path != "/api/v3":
+        raise ValueError("for GitHub Enterprise Server use https://HOST/api/v3")
+    return GitHubSite(f"https://{netloc}/api/v3", netloc, "ghes")
+
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     """Refuse every redirect: the allowlist is checked on one URL, so we never follow
@@ -133,7 +214,7 @@ class GitHubHTTP:
     Honors Retry-After once on rate limits.
     """
 
-    def __init__(self, token: str, allow: list[tuple[str, re.Pattern]], base: str = "https://api.github.com"):
+    def __init__(self, token: str, allow: list[tuple[str, re.Pattern]], base: str = DEFAULT_GITHUB_API):
         if not token:
             raise ValueError("a GitHub token is required")
         self._token = token
@@ -233,6 +314,16 @@ def fingerprint(*parts: Any) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def principal_realm(principal: str) -> str:
+    """Which tracker account system a principal belongs to: ``github`` (github.com),
+    ``github@HOST`` (GHES or GHE.com), ``jira`` (Jira Cloud) or ``jira@SITE`` (Jira Data
+    Center). Accounts on two realms are never the same account, and a reviewer for one
+    realm must never apply a proposal an agent filed against another."""
+    if principal.startswith(("github@", "jira@")):
+        return principal.split("#", 1)[0]
+    return principal.split(":", 1)[0]
+
+
 def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
     labels = [l["name"] for l in raw.get("labels", [])]
     due = next((l[4:] for l in labels if l.startswith("due:")), None)
@@ -249,22 +340,37 @@ def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
     }
 
 
+_LOGIN = re.compile(r"[a-z0-9](?:[a-z0-9_.-]{0,99})", re.ASCII)  # incl. GHES/EMU logins like jo_acme
+
+
+def _repo_allowlist(repos: list[str]) -> set[str]:
+    allowed = {r.strip().lower() for r in repos if r.strip()}
+    if not allowed:
+        raise ValueError("set COMMITGUARD_GITHUB_REPOS to the repositories the agent may use")
+    for r in allowed:
+        if not re.fullmatch(rf"{_NAME}/{_NAME}", r, re.ASCII):
+            raise ValueError(f"invalid repository in allowlist: {r}")
+    return allowed
+
+
 class GitHubAgentTracker:
     """Read and comment on issues in an allowlisted set of repositories."""
 
-    def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP):
-        self._repos = {r.strip().lower() for r in repos if r.strip()}
-        if not self._repos:
-            raise ValueError("set COMMITGUARD_GITHUB_REPOS to the repositories the agent may use")
-        for r in self._repos:
-            if not re.fullmatch(rf"{_NAME}/{_NAME}", r, re.ASCII):
-                raise ValueError(f"invalid repository in allowlist: {r}")
-        self._http = http_cls(token, AGENT_ALLOW)
+    def __init__(self, token: str, repos: list[str], http_cls=GitHubHTTP, api_url: str | None = None):
+        self._repos = _repo_allowlist(repos)
+        self._site = parse_github_api_url(api_url)
+        self._http = http_cls(token, AGENT_ALLOW, base=self._site.api)
         self._visibility: dict[str, tuple[float, str]] = {}
 
     def repo_audience(self, owner: str, repo: str) -> str:
-        """``public`` only when GitHub says the repo is public; anything else, including
-        an error or no answer, counts as private (fail closed)."""
+        """``public`` only when github.com says the repo is public; anything else, including
+        an error or no answer, counts as private (fail closed). Labels name the host, so
+        acme/app on github.com and on a GitHub Enterprise Server are different places.
+
+        On GitHub Enterprise Server and GHE.com, a "public" repository is visible to the
+        instance's users, not to the internet, so it is the instance's own audience
+        (``github:HOST``), never ``public``: what an agent read there is held before it
+        can be posted on github.com."""
         name = f"{owner}/{repo}".lower()
         cached = self._visibility.get(name)
         if cached and time.monotonic() - cached[0] < VISIBILITY_TTL_SECONDS:
@@ -274,7 +380,10 @@ class GitHubAgentTracker:
         except (RuntimeError, PermissionError):
             meta = {}
         public = meta.get("private") is False and meta.get("visibility", "public") == "public"
-        label = PUBLIC if public else f"github:{name}"
+        if public:
+            label = PUBLIC if self._site.dotcom else f"github:{self._site.host}"
+        else:
+            label = f"github:{self._site.host}/{name}"
         self._visibility[name] = (time.monotonic(), label)
         return label
 
@@ -290,7 +399,8 @@ class GitHubAgentTracker:
                 me = self._http.request("GET", "/user") or {}
             except (RuntimeError, PermissionError):
                 me = {}
-            self._principal = f"github:{me['login'].lower()}" if me.get("login") else None
+            login = str(me.get("login") or "").lower()
+            self._principal = self._site.principal(login) if _LOGIN.fullmatch(login) else None
         return self._principal
 
     def _check_repo(self, owner: str, repo: str) -> None:

@@ -120,9 +120,12 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
 _CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u115f\u1160\u180e"
                       r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0]")
 # A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
-# 24 hex characters, or "<digits>:<uuid>".
+# 24 hex characters, or "<digits>:<uuid>". GitHub Enterprise Managed Users logins end in
+# "_shortcode", and Jira Data Center user names may contain "." "_" "@" "+" "-", so a
+# name of letters, digits and those characters (up to 64) is accepted too.
 _OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
-                    r"|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$",
+                    r"|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+                    r"|[A-Za-z0-9][A-Za-z0-9._@+-]{0,63})?$",
                     re.ASCII)
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 # A command at the start of a line, also behind markdown quote or list markers ("> /ok", "- /ok").
@@ -168,7 +171,8 @@ def validate_changes(changes: dict) -> dict[str, str]:
         if field == "status" and value not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
         if field == "owner" and not _OWNER.match(value):
-            raise ValueError("owner must be a GitHub username or a Jira account id, or empty to unassign")
+            raise ValueError("owner must be a GitHub username, a Jira account id or a Jira Data Center user name, "
+                             "or empty to unassign")
         if field == "due_date":
             if not _DATE.match(value):
                 raise ValueError("due_date must be YYYY-MM-DD")
@@ -300,6 +304,9 @@ class AgentClient:
 
     def comment(self, issue_id: str, body: str, run_id: str) -> dict:
         body = prepare_comment(body)
+        check = getattr(self._tracker, "check_comment", None)
+        if check is not None:
+            check(issue_id, body)  # e.g. Jira Data Center: nothing that could leave {noformat}
         issue = self._require(issue_id)
         target = self._comment_audience(issue)
         sources = self._sources_for(issue)

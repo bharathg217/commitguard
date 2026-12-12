@@ -54,12 +54,14 @@ def agent_tracker_from_env(conn) -> AgentTracker:
     github = jira = None
     if "github" in names:
         github = GitHubAgentTracker(os.environ.get("COMMITGUARD_GITHUB_TOKEN", ""),
-                                    os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","))
+                                    os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","),
+                                    api_url=os.environ.get("COMMITGUARD_GITHUB_API_URL"))
     if "jira" in names:
         jira = JiraAgentTracker(os.environ.get("COMMITGUARD_JIRA_URL", ""),
                                 os.environ.get("COMMITGUARD_JIRA_EMAIL", ""),
                                 os.environ.get("COMMITGUARD_JIRA_TOKEN", ""),
-                                os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","))
+                                os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","),
+                                flavor=os.environ.get("COMMITGUARD_JIRA_FLAVOR", "cloud"))
     if github and not jira:
         return github
     if jira and not github:
