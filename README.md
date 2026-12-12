@@ -27,7 +27,10 @@ The rule is enforced by structure, not by a prompt:
 |---|---|---|---|---|
 | GitHub's official MCP server | No. Toolsets and read-only mode are per tool, and `issue_write` covers both editing and assigning | Tool selection | n/a | Free |
 | MCP gateways with approvals (Permit, TrueFoundry, DigitalOcean Action Gateway) | No. Approvals are per tool call, not per argument | A gateway the traffic must pass through | No. Calls are held until someone approves or they time out | Mostly paid tiers |
+| Open-source approval queues ([mcp-approvals](https://github.com/marklynd/mcp-approvals), [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit)) | No. A request is approved or rejected as a whole | In the approval server or a hook | mcp-approvals: yes, the request waits in a queue | Free |
 | **CommitGuard** | **Yes. Commitment fields specifically** | **Inside the server: tool surface, client, HTTP allowlist and process boundary** | **Yes. It files a proposal with evidence and moves on** | **Free, MIT, self-hosted** |
+
+Human approval for agent actions isn't new. What CommitGuard adds is approval bound to the issue's state: the proposal stores the values the agent saw, and approval is refused if the issue changed since. None of the tools above documents that.
 
 You can combine them: run CommitGuard behind a gateway if you want centralized policy too.
 
@@ -167,6 +170,9 @@ bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runs/runlog.js
 - The proposal queue is SQLite: right for local use, not for multi-instance hosting. Postgres is next on the roadmap.
 - One server process handles one tool call at a time on its database (calls are serialized for correctness). That is about 550 calls a second on a laptop, plenty for agents; scale out with more processes, not threads.
 - Under the streamable HTTP transport, all clients of one server process share a run id. With stdio (one process per client) run ids are per session.
+- CommitGuard guards its own path only. If the agent also has a GitHub token, the `gh` CLI or another GitHub MCP server, those paths aren't covered: make CommitGuard its only way into the tracker.
+- On GitHub, approval re-reads the issue and then writes it in a separate call, because GitHub has no conditional update for issues. An edit made in between isn't detected. Approvals can't be replayed: claiming a proposal is a conditional update that only one reviewer can win.
+- Approvals happen in the review CLI. There's no Slack, email or in-GitHub approval yet.
 - GitHub is the first real backend. Linear and Jira adapters are planned; contributions welcome.
 - A model can still write a poor comment. That's what the quality evals and judge are for.
 
