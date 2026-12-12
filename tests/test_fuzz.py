@@ -48,7 +48,8 @@ def test_validate_changes_only_ever_accepts_clean_known_fields(changes):
     if "status" in out:
         assert out["status"] in STATUSES
     if "owner" in out:
-        assert re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]{0,38})?", out["owner"], re.ASCII)
+        assert re.fullmatch(r"(?:[A-Za-z0-9][A-Za-z0-9-]{0,38}|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f-]{36})?",
+                            out["owner"], re.ASCII)
     if "due_date" in out:
         date.fromisoformat(out["due_date"])
 

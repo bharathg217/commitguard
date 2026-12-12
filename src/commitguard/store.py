@@ -98,7 +98,11 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
 
 
 _CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
-_OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))?$", re.ASCII)
+# A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
+# 24 hex characters, or "<digits>:<uuid>".
+_OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
+                    r"|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$",
+                    re.ASCII)
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 _SLASH_COMMAND = re.compile(r"(?m)^\s*/[A-Za-z][\w-]*")
 _MENTION = re.compile(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9_.-]+)?)")
@@ -127,7 +131,7 @@ def validate_changes(changes: dict) -> dict[str, str]:
         if field == "status" and value not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
         if field == "owner" and not _OWNER.match(value):
-            raise ValueError("owner must be a username (letters, digits, '-'), or empty to unassign")
+            raise ValueError("owner must be a GitHub username or a Jira account id, or empty to unassign")
         if field == "due_date":
             if not _DATE.match(value):
                 raise ValueError("due_date must be YYYY-MM-DD")

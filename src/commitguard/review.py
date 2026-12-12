@@ -211,3 +211,83 @@ class ReviewerClient:
                                    (proposal_id,))
                 audit(self._conn, self.reviewer, "reconciled", {"proposal": proposal_id, "result": "not applied"})
         return {"proposal_id": proposal_id, "state": "approved" if applied else "pending"}
+
+
+# --------------------------------------------------------------------------- jira
+from .jira import _API, _KEY_PATH, JIRA_AGENT_ALLOW, JiraAgentTracker, JiraHTTP, jira_status  # noqa: E402
+
+JIRA_REVIEWER_ALLOW = JIRA_AGENT_ALLOW + [
+    ("PUT", re.compile(rf"{_API}/issue/{_KEY_PATH}", re.ASCII)),
+    ("GET", re.compile(rf"{_API}/issue/{_KEY_PATH}/transitions", re.ASCII)),
+    ("POST", re.compile(rf"{_API}/issue/{_KEY_PATH}/transitions", re.ASCII)),
+    ("GET", re.compile(rf"{_API}/myself")),
+]
+
+_STATUS_CATEGORY = {"open": "new", "in_progress": "indeterminate", "done": "done", "closed": "done"}
+
+
+class JiraReviewerTracker(JiraAgentTracker):
+    def __init__(self, base: str, email: str, token: str, projects: list[str], http_cls=JiraHTTP):
+        super().__init__(base, email, token, projects, http_cls)
+        self._http = http_cls(base, email, token, JIRA_REVIEWER_ALLOW)
+
+    def identity(self) -> str | None:
+        """The reviewer is whoever owns the reviewer API token."""
+        me = self._http.request("GET", f"{_API}/myself") or {}
+        if not me.get("accountId"):
+            return None
+        return f"{me.get('displayName') or 'jira-user'} <{me['accountId']}>"
+
+    def _transition_for(self, key: str, target: str) -> str:
+        res = self._http.request("GET", f"{_API}/issue/{key}/transitions") or {}
+        options = res.get("transitions", [])
+        exact = [t for t in options if jira_status({"name": (t.get("to") or {}).get("name", "")}) == target]
+        by_cat = [t for t in options
+                  if ((t.get("to") or {}).get("statusCategory") or {}).get("key") == _STATUS_CATEGORY.get(target)]
+        pick = exact if exact else by_cat
+        if len(pick) != 1:
+            names = sorted({(t.get("to") or {}).get("name", "?") for t in options})
+            raise ValueError(f"no single Jira transition to '{target}' from here; available: {names}")
+        return str(pick[0]["id"])
+
+    def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
+        key = self._check(issue_id)
+        # Find the transition first, so an impossible status fails before anything is written.
+        transition = self._transition_for(key, changes["status"]) if "status" in changes else None
+        fields: dict[str, Any] = {}
+        if "title" in changes:
+            fields["summary"] = changes["title"]
+        if "due_date" in changes:
+            fields["duedate"] = changes["due_date"]
+        if "owner" in changes:
+            fields["assignee"] = {"accountId": changes["owner"]} if changes["owner"] else None
+        if fields:
+            self._http.request("PUT", f"{_API}/issue/{key}", {"fields": fields})
+        if transition:
+            self._http.request("POST", f"{_API}/issue/{key}/transitions", {"transition": {"id": transition}})
+
+
+class RoutedReviewerTracker:
+    """Reviewer side of a GitHub + Jira server. Each write goes to the tracker that owns the id."""
+
+    def __init__(self, github=None, jira=None):
+        if github is None and jira is None:
+            raise ValueError("configure at least one tracker")
+        self._github, self._jira = github, jira
+
+    def _pick(self, issue_id: str):
+        from .jira import is_jira_key
+        t = self._jira if is_jira_key(issue_id) else self._github
+        if t is None:
+            raise PermissionError("that tracker is not configured for review")
+        return t
+
+    def identity(self) -> str | None:
+        names = [n for n in (t.identity() for t in (self._github, self._jira) if t is not None) if n]
+        return " / ".join(names) or None
+
+    def get(self, issue_id: str) -> dict | None:
+        return self._pick(issue_id).get(issue_id)
+
+    def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
+        self._pick(issue_id).apply(issue_id, changes, reviewer)
