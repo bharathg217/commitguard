@@ -30,7 +30,7 @@ Each confirmation covers **one decision on one proposal exactly as stored**, the
    commitguard passkey-enroll --name bharath      # uses $COMMITGUARD_PASSKEYS and $REVIEW_ORIGIN
    ```
 
-   It asks you to type the name again, then shows a one-time code and a link (`https://review.example.com/enroll#code=...`) on the terminal only. Open the link on the device that will hold the passkey (or type the code on the `/enroll` page) and create the passkey. The code works once and for 10 minutes. For a container, use `docker exec -it <container> commitguard passkey-enroll --name bharath`: `-it` gives it a terminal. Every enrollment is written to the audit log (`passkey_enrolled`).
+   It asks you to type the name again, then shows a one-time code and a link (`https://review.example.com/enroll#code=...`) on the terminal only. Open the link on the device that will hold the passkey (or type the code on the `/enroll` page) and create the passkey. The code works once and for 10 minutes. For a container, use `docker exec -it <container> commitguard passkey-enroll --name bharath`: `-it` gives it a terminal. Every enrollment through the page is written to the audit log (`passkey_enrolled`); a line added to the file by hand isn't, so compare the file with the audit log now and then.
 
 5. **Review** at `https://review.example.com/review`. Sign in with your passkey to see the full text (titles, held comments); signed out, the page shows the same redacted listing as before and no decision buttons. Select several proposals to approve or reject them one after another: each still asks for its own confirmation.
 
@@ -46,7 +46,7 @@ Each confirmation covers **one decision on one proposal exactly as stored**, the
 | Counter | When either the stored or the new sign counter is non-zero, the new one must be higher, checked again under a lock before it's saved. A lower or equal value is refused as a possible clone. |
 | Decide | The result is a `VerifiedDecision` (reviewer name, decision, proposal id, digest, `human_verified=True`). `ReviewerClient` checks all three against the stored proposal again, claims it only if its nonce, changes and before-values are unchanged, and runs the same checks and apply path as an SSH-signed decision. The reviewer is recorded as `name (passkey)`; the result and the audit entry carry `human_verified`. If the decision fails after a valid confirmation, the proposal's nonce is rotated. |
 
-**Sessions.** Signing in (a separate challenge, valid 5 minutes) creates a 15-minute session that only shows full proposal text; it never authorizes a decision. It has two secrets, and both are needed: an `HttpOnly`, `SameSite=Strict` cookie (`__Host-` prefixed and `Secure` over HTTPS), and a view token the page keeps in `sessionStorage` and sends as a header. The second one matters on localhost, where browsers send cookies to every port: another local web server could receive the cookie, but not the view token.
+**Sessions.** Signing in (a separate challenge, valid 5 minutes) creates a 15-minute session that only shows full proposal text; it never authorizes a decision, and it ends at once if its passkey is revoked. It has two secrets, and both are needed: an `HttpOnly`, `SameSite=Strict` cookie (`__Host-` prefixed and `Secure` over HTTPS), and a view token the page keeps in `sessionStorage` and sends as a header. The second one matters on localhost, where browsers send cookies to every port: another local web server could receive the cookie, but not the view token.
 
 **CSRF.** Every `/passkey/*` request must be a JSON `POST` whose `Origin` header is exactly `REVIEW_ORIGIN`, and is refused when `Sec-Fetch-Site` says it isn't same-origin. A cross-site page can't set that Origin, can't send JSON without a CORS preflight (which is never answered), and doesn't get the SameSite cookie. Decisions don't rely on the session at all.
 
@@ -61,7 +61,7 @@ Each confirmation covers **one decision on one proposal exactly as stored**, the
 bharath  gV3k...  pQECAyYgASFYI...  0
 ```
 
-Only the review-server writes it, replacing the whole file atomically. To revoke a passkey, delete its line. Pending enrollment codes are stored as SHA-256 hashes in `allowed_passkeys.enroll/` beside it, one file each, removed on first use.
+Only the review-server writes it, replacing the whole file atomically. To revoke a passkey, delete its line: it can't confirm anything after that, and a session it started ends on its next request. Decisions it already confirmed stay made. Pending enrollment codes are stored as SHA-256 hashes in `allowed_passkeys.enroll/` beside it, one file each, removed on first use.
 
 ## An agent on the same machine enrolling its own passkey
 
@@ -71,8 +71,8 @@ What stops it:
 - **A code is needed, and creating one needs write access to the credentials directory**, the same access needed to edit `allowed_passkeys` directly. In a [broker deployment](BROKER.md) the agent has neither.
 - **The code is shown only on a terminal.** `passkey-enroll` refuses unless stdin and stdout are terminals and it can open the controlling terminal (`/dev/tty`, or the Windows console); it writes the code there, not to stdout, so it isn't captured by pipes, CI logs or an agent's command output. Run from a typical agent shell tool (pipes, no terminal) it refuses before creating anything.
 - **It asks you to type the reviewer name again** on that terminal. If something else starts it on a terminal you're using, the prompt appears in front of you and waits for you.
-- **Codes are single-use, 10 minutes, 120 bits.** If someone else uses your code first, your attempt fails with "already used": treat that as an alarm, check the file and the audit log, and delete lines you don't recognise.
-- **Every enrollment is audited** (`passkey_enrolled` with the reviewer name), and a passkey can't be enrolled twice or under a second name.
+- **Codes are single-use, 10 minutes, 120 bits.** If someone else uses your code first, your attempt fails with "unknown or already used enrollment code": treat that as an alarm, check the file and the audit log, and delete lines you don't recognise.
+- **Every enrollment through the page is audited** (`passkey_enrolled` with the reviewer name; a line added to the file by hand isn't), and a passkey can't be enrolled twice or under a second name.
 
 What it doesn't stop:
 - **Anything that can write the credentials file or its `.enroll` folder** can add its own passkey. Protect them like `allowed_signers`: owned by the broker, not writable by the agent's user.

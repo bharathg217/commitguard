@@ -58,6 +58,18 @@ def rotate_nonce(conn: sqlite3.Connection, proposal_id: str) -> None:
                      (uuid.uuid4().hex, proposal_id))
 
 
+def batch_is_spent(conn: sqlite3.Connection, items: dict[str, str]) -> bool:
+    """True when no listed proposal is still pending at its signed digest, so the batch
+    signature can approve nothing more: every proposal in it was decided, or retired by an
+    earlier presentation. Such a batch must change nothing; otherwise replaying an old one
+    would rotate the nonces again and make the reviewer's fresh decisions fail as "changed"."""
+    for pid, digest in items.items():
+        row = conn.execute("SELECT * FROM proposals WHERE id = ?", (pid,)).fetchone()
+        if row is not None and row["state"] == "pending" and proposal_digest(row) == digest:
+            return False
+    return True
+
+
 def proposal_digest(row: Any) -> str:
     """sha256 over everything the reviewer is deciding on. Any change to the proposal
     after it was shown (or signed) gives a different digest."""
@@ -574,6 +586,13 @@ class ReviewerClient:
         self.signer, self.passkey, self.human_verified = None, None, False
         if self.signers:
             self._signed_by(check_batch(self.signers, wanted, signature or "", self.touch_keys))
+        if self.signers and batch_is_spent(self._conn, wanted):
+            # A replay: nothing in it can be approved, so refuse it with no side effects at all
+            # (no nonce rotation, no audit entry in the signer's name).
+            return {"batch": True, "reviewer": self.reviewer, "reviewer_verified": self.verified, "approved": 0,
+                    "refused": len(wanted), "results": [
+                        {"proposal_id": pid, "state": "refused", "error": self._spent_reason(pid)}
+                        for pid in sorted(wanted)]}
         results = []
         try:
             for pid in sorted(wanted):
@@ -583,9 +602,10 @@ class ReviewerClient:
                     results.append({"proposal_id": pid, "state": "refused", "error": str(exc)[:500]})
         finally:
             done = {r["proposal_id"] for r in results if r.get("state") == "approved"}
+            # This signature can't be tried again on anything it didn't approve.
             for pid in wanted:
                 if pid not in done:
-                    rotate_nonce(self._conn, pid)  # this signature can't be tried on it again
+                    rotate_nonce(self._conn, pid)
         approved = sum(1 for r in results if r["state"] == "approved")
         with self._conn:
             audit(self._conn, self.reviewer, "approve_batch",
@@ -594,6 +614,14 @@ class ReviewerClient:
                    **(self.signer.audit() if self.signer else {})})
         return {"batch": True, "reviewer": self.reviewer, "reviewer_verified": self.verified,
                 "approved": approved, "refused": len(results) - approved, "results": results}
+
+    def _spent_reason(self, proposal_id: str) -> str:
+        row = self._conn.execute("SELECT state FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if row is None:
+            return f"proposal {proposal_id} not found"
+        if row["state"] != "pending":
+            return f"proposal {proposal_id} is {row['state']}, not pending"
+        return "this batch signature was already used on it, or it changed since signing; review it again"
 
     def _approve_in_batch(self, proposal_id: str, signed_digest: str) -> dict:
         pre = self._row(proposal_id)
@@ -645,7 +673,10 @@ class ReviewerClient:
             if solo is None:
                 self._release(proposal_id, "self-approval")
                 raise PermissionError(self._self_approval_refused())
-        if row["agent_id"].casefold() == self.reviewer.casefold():
+        # Signed and passkey reviewers are labelled "name (signed)" / "name (passkey)": compare
+        # the bare name too, or this check could never match for them.
+        names = {self.reviewer, self.signer.name if self.signer else "", self.passkey.reviewer if self.passkey else ""}
+        if row["agent_id"].casefold() in {n.casefold() for n in names if n}:
             self._release(proposal_id, "self-approval")
             raise PermissionError("the reviewer has the agent's name; a named human reviewer is required")
         changes = json.loads(row["changes"])

@@ -133,6 +133,13 @@ def _check(key_blob: bytes, sig_blob: bytes, data: bytes) -> bool | None:
     raw = s.string()
     curves = {b"nistp256": (ec.SECP256R1(), hashes.SHA256()), b"nistp384": (ec.SECP384R1(), hashes.SHA384()),
               b"nistp521": (ec.SECP521R1(), hashes.SHA512())}
+    # A key type we know with a signature type that doesn't belong to it is a forgery, not
+    # "can't tell": answering None here would send it on to ssh-keygen. (ssh-keygen also
+    # refuses RSA signatures made with SHA-1, "ssh-rsa", in SSHSIG.)
+    allowed = {b"ssh-ed25519": (b"ssh-ed25519",), b"ssh-rsa": (b"rsa-sha2-256", b"rsa-sha2-512")}
+    if (ktype in allowed and stype not in allowed[ktype]) \
+            or ((ktype.startswith(b"ecdsa-sha2-") or ktype in SK_KEY_TYPES) and stype != ktype):
+        return False
     try:
         if ktype == b"ssh-ed25519" and stype == b"ssh-ed25519":
             ed25519.Ed25519PublicKey.from_public_bytes(k.string()).verify(raw, data)

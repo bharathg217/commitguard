@@ -49,6 +49,7 @@ from typing import Any
 
 from .review import (
     ReviewerClient,
+    batch_is_spent,
     batch_items,
     check_batch,
     proposal_digest,
@@ -84,6 +85,15 @@ def _host_allowed(host: str, allowed: list[str]) -> bool:
     return any(host == a or (a.endswith(":*") and name == a[:-2]) for a in allowed)
 
 
+def _json(raw: bytes) -> Any:
+    """Parse a request body. Deep nesting ("[[[[...") makes json raise RecursionError, which
+    isn't a ValueError: without this it escapes as a 500 with a traceback for every request."""
+    try:
+        return json.loads(raw or b"{}")
+    except RecursionError:
+        raise ValueError("request body is nested too deeply") from None
+
+
 def _h(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -95,29 +105,34 @@ class Sessions:
     Each session has two secrets and needs both: an HttpOnly, SameSite=Strict cookie, and a
     view token the page keeps in its own (per-origin) storage and sends as a header. Browsers
     send localhost cookies to every port, so on localhost another local web server could
-    receive the cookie; without the view token it shows nothing."""
+    receive the cookie; without the view token it shows nothing.
+
+    A session remembers which passkey started it and ends as soon as that passkey's line is
+    removed from the allowed-passkeys file (revocation), not 15 minutes later."""
 
     def __init__(self, lifetime: int):
         self.lifetime = lifetime
-        self._live: dict[str, tuple[str, float, str]] = {}
+        self._live: dict[str, tuple[str, float, str, bytes]] = {}
         self._lock = threading.Lock()
 
-    def start(self, name: str) -> tuple[str, str]:
+    def start(self, name: str, credential_id: bytes = b"") -> tuple[str, str]:
         cookie, view = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
         with self._lock:
             now = time.time()
-            for k in [k for k, (_, t, _v) in self._live.items() if t < now]:
+            for k in [k for k, (_, t, _v, _c) in self._live.items() if t < now]:
                 del self._live[k]
-            self._live[_h(cookie)] = (name, now + self.lifetime, _h(view))
+            self._live[_h(cookie)] = (name, now + self.lifetime, _h(view), credential_id)
         return cookie, view
 
-    def who(self, cookie: str | None, view: str | None) -> str | None:
+    def who(self, cookie: str | None, view: str | None, enrolled=None) -> str | None:
         if not cookie or not view or len(cookie) > 100 or len(view) > 100:
             return None
         with self._lock:
             found = self._live.get(_h(cookie))
         if not found or found[1] < time.time() or not secrets.compare_digest(found[2], _h(view)):
             return None
+        if enrolled is not None and not enrolled(found[3]):
+            return None  # the passkey was revoked: its session ends now
         return found[0]
 
     def end(self, token: str | None) -> None:
@@ -264,7 +279,8 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         if method == "GET" and path == "/proposals":
             # Read-only and off the event loop: a busy database can't stall the server.
             rows = await asyncio.to_thread(lambda: lister().pending(expire=False))
-            viewer = sessions.who(_cookie(headers, cookie_name), headers.get("x-commitguard-view")) \
+            viewer = sessions.who(_cookie(headers, cookie_name), headers.get("x-commitguard-view"),
+                                  lambda cid: passkeys.file.find(cid) is not None) \
                 if passkeys is not None else None
             if viewer:
                 return await respond(send, 200, {"full": True, "reviewer": viewer, "proposals": rows})
@@ -280,7 +296,7 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                 if not signers_file:  # passkey decisions are per proposal; a batch needs one SSH signature
                     raise PermissionError("batch approval needs SSH signatures (COMMITGUARD_APPROVAL_SIGNERS), "
                                           "which aren't enabled here; approve each proposal on the review page")
-                data = json.loads(await read_body(receive) or b"{}")
+                data = _json(await read_body(receive))
                 if not isinstance(data, dict):
                     return await respond(send, 400, {"error": "send a JSON object"})
                 signature = str(data.get("signature", ""))
@@ -303,8 +319,9 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                 except Exception:
                     conn = connect(db_path)  # a valid batch failed as a whole: retire it for every item
                     try:
-                        for pid in items:
-                            rotate_nonce(conn, pid)
+                        if not batch_is_spent(conn, items):  # a replayed batch changes nothing
+                            for pid in items:
+                                rotate_nonce(conn, pid)
                     finally:
                         conn.close()
                     raise
@@ -319,7 +336,7 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
             try:
                 if not signers_file:
                     raise PermissionError("SSH-signed decisions aren't enabled here; use the review page")
-                data = json.loads(await read_body(receive) or b"{}")
+                data = _json(await read_body(receive))
                 if not isinstance(data, dict):
                     return await respond(send, 400, {"error": "send a JSON object"})
                 pid, decision = str(data.get("proposal_id", "")), data.get("decision")
@@ -366,15 +383,15 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         if not same_origin_json(headers):
             return await respond(send, 403, {"error": "passkey requests must come from the review page"})
         try:
-            data = json.loads(await read_body(receive, MAX_ENROLL_BODY if path == "/passkey/enroll" else MAX_BODY)
-                              or b"{}")
+            data = _json(await read_body(receive, MAX_ENROLL_BODY if path == "/passkey/enroll" else MAX_BODY))
             if not isinstance(data, dict):
                 return await respond(send, 400, {"error": "send a JSON object"})
             if path == "/passkey/login/options":
                 return await respond(send, 200, await asyncio.to_thread(passkeys.login_options))
             if path == "/passkey/login":
-                name = await checked(passkeys.verify_login, data.get("ticket"), data.get("credential"))
-                cookie, view = sessions.start(name)
+                cred = await checked(passkeys.verify_login_credential, data.get("ticket"), data.get("credential"))
+                name = cred.name
+                cookie, view = sessions.start(name, cred.credential_id)
                 return await respond(send, 200, {"reviewer": name, "expires_in": SESSION_LIFETIME, "view": view},
                                      session_cookie(cookie, SESSION_LIFETIME))
             if path == "/passkey/logout":

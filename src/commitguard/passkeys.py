@@ -392,6 +392,10 @@ class PasskeyAuthority:
                 "ticket": self.tickets.seal({"k": "login", "t": issued_at, "s": b64u(salt)})}
 
     def verify_login(self, ticket: Any, credential: Any) -> str:
+        return self.verify_login_credential(ticket, credential).name
+
+    def verify_login_credential(self, ticket: Any, credential: Any) -> Credential:
+        """The enrolled passkey that signed in (so a session can end when it's revoked)."""
         t = self.tickets.open(ticket)
         issued_at = t.get("t")
         if t.get("k") != "login" or not isinstance(issued_at, int):
@@ -403,7 +407,7 @@ class PasskeyAuthority:
             salt = unb64u(t.get("s", ""))
         except ValueError:
             raise PermissionError("malformed challenge ticket") from None
-        return self._assert(credential, login_challenge(issued_at, salt), issued_at + LOGIN_LIFETIME_SECONDS).name
+        return self._assert(credential, login_challenge(issued_at, salt), issued_at + LOGIN_LIFETIME_SECONDS)
 
     # ---- enrollment
     def enroll_options(self, code: Any) -> dict:
