@@ -78,6 +78,9 @@ def proposal_digest(row: Any) -> str:
     after it was shown (or signed) gives a different digest."""
     fields = {k: row[k] for k in ("id", "issue_id", "agent_id", "agent_principal", "changes", "before",
                                   "rationale", "evidence", "created_at", "expires_at", "decision_nonce")}
+    kind = row["kind"] if "kind" in row.keys() else None
+    if kind:  # release proposals; issue proposals keep the digest older versions computed
+        fields["kind"] = kind
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -448,7 +451,7 @@ class ReviewerClient:
     """
 
     def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None,
-                 touch_keys: str | None = None, require_proof: bool = False):
+                 touch_keys: str | None = None, require_proof: bool = False, releases: Any = None):
         signers = signers or os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
         self.touch_keys = touch_keys_from_env(touch_keys)
         name = (reviewer or "").strip()
@@ -475,6 +478,17 @@ class ReviewerClient:
         self.signer: Signer | None = None  # the SSH signer of the current decision, if it was signed
         self.passkey: VerifiedDecision | None = None  # the passkey proof of the current decision, if any
         self.human_verified = False
+        self._releases = releases  # a release_gate.ReleaseGate; read from the environment when needed
+
+    def release_gate(self):
+        if self._releases is None:
+            from .release_gate import gate_from_env
+            self._releases = gate_from_env()
+        if self._releases is None:
+            raise PermissionError("releases need GitHub access on the reviewer side: a GitHub App "
+                                  "(COMMITGUARD_GITHUB_APP_ID, COMMITGUARD_GITHUB_APP_KEY_FILE) or "
+                                  "COMMITGUARD_REVIEWER_GITHUB_TOKEN, with COMMITGUARD_GITHUB_REPOS")
+        return self._releases
 
     def digest(self, proposal_id: str) -> str:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -517,6 +531,9 @@ class ReviewerClient:
             for k in ("changes", "before", "evidence"):
                 r[k] = json.loads(r[k])
             r["leak_sources"] = json.loads(r["leak_sources"]) if r.get("leak_sources") else []
+            if r.get("kind") == "release":
+                from .releases import summary
+                r["release"] = summary(r)
         return rows
 
     def expire_stale(self) -> int:
@@ -561,7 +578,15 @@ class ReviewerClient:
             self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature, proof)
         else:
             self.signer, self.passkey, self.human_verified = None, None, False
+        if self._is_release(proposal_id):
+            if allow_leak:
+                raise PermissionError("--allow-leak doesn't apply to a release proposal")
+            return self._approve_release(proposal_id, pre, "single")
         return self._approve_row(proposal_id, pre, allow_leak)
+
+    def _is_release(self, proposal_id: str) -> bool:
+        row = self._conn.execute("SELECT kind FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        return row is not None and row["kind"] == "release"
 
     def _row(self, proposal_id: str) -> sqlite3.Row:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -630,6 +655,8 @@ class ReviewerClient:
         if proposal_digest(pre) != signed_digest:
             raise PermissionError("the proposal is not the one in the batch (it changed, or was signed for an "
                                   "earlier attempt); review it again")
+        if pre["kind"] == "release":
+            return self._approve_release(proposal_id, pre, "batch")
         if pre["leak_sources"]:
             raise PermissionError("this proposal was written after the agent read somewhere more private; it "
                                   "can't be approved in a batch. Review it on its own: commitguard approve "
@@ -751,6 +778,85 @@ class ReviewerClient:
         return {"proposal_id": proposal_id, "state": "approved", "applied": changes,
                 "reviewer": self.reviewer, "reviewer_verified": self.verified, "human_verified": self.human_verified}
 
+    # ----------------------------------------------------------------------- releases
+    def approve_by_policy(self, proposal_id: str) -> dict:
+        """Static auto-approval (COMMITGUARD_RELEASE_AUTO_APPROVE) for non-production releases,
+        after every drift check. Production is never approved here: the hard ceiling below
+        refuses it even if the configuration were changed to allow it."""
+        from .releases import auto_approve_envs, release_of
+        row = self._row(proposal_id)
+        if row["kind"] != "release" or release_of(row)["environment"] not in auto_approve_envs():
+            raise PermissionError("this release's environment isn't approved by policy; a person must approve it")
+        self.signer, self.passkey, self.human_verified = None, None, False
+        self.reviewer, self.verified = "policy:auto-approve", False
+        return self._approve_release(proposal_id, None, "policy")
+
+    def _approve_release(self, proposal_id: str, pre: Any, method: str) -> dict:
+        """Approve one release proposal: claim it, enforce the production ceiling and the
+        account rules, re-read GitHub (drift check), then record it as approved for 15 minutes.
+        A drift refuses the proposal for good; an unreachable GitHub puts it back to pending."""
+        from .release_gate import ReleaseDrift, answer_gates, approval_window, check_drift, refuse
+        from .releases import is_production, release_of
+        row = self._claim(proposal_id, "applying", signed_row=pre)
+        if pre is not None and proposal_digest(row) != proposal_digest(pre):
+            self._release(proposal_id, "proposal changed after signing")
+            raise PermissionError("the proposal changed after it was signed")
+        rel = release_of(row)
+        production = bool(rel.get("production", True)) or is_production(rel["environment"])
+        if production and method != "single":
+            # Hard rule: production is approved by one person deciding on this one release.
+            self._release(proposal_id, f"production release refused in a {method} approval")
+            raise PermissionError(f"{rel['environment']} is a production environment: its releases are never "
+                                  f"approved in a batch or by policy; approve {proposal_id} on its own")
+        if production and self.signer is None and self.passkey is None:
+            self._release(proposal_id, "production release needs a signed or passkey decision")
+            raise PermissionError("production releases need a signed decision (--sign-with) or a passkey "
+                                  "confirmation on the review page")
+        agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
+        solo = None
+        if rel["requested_by"]["kind"] == "agent" and self.principals and not agent_principals:
+            self._release(proposal_id, "agent account unknown")
+            raise PermissionError("this release doesn't record which account the agent used; reject it")
+        if agent_principals & self.principals:
+            solo = self.signer.human_proof if (self.signers and self.signer and self.passkey is None) else None
+            if solo is None:
+                self._release(proposal_id, "self-approval")
+                raise PermissionError(self._self_approval_refused())
+        names = {self.reviewer, self.signer.name if self.signer else "", self.passkey.reviewer if self.passkey else ""}
+        if row["agent_id"].casefold() in {n.casefold() for n in names if n}:
+            self._release(proposal_id, "self-approval")
+            raise PermissionError("the reviewer has the requester's name; a named human reviewer is required")
+        try:
+            gate = self.release_gate()
+            check_drift(gate, rel, json.loads(row["before"])["checks"])
+        except ReleaseDrift as exc:
+            refuse(self._conn, proposal_id, str(exc), self.reviewer, self._releases)
+            raise ValueError(f"release refused, nothing was approved: {exc}") from None
+        except Exception as exc:
+            self._release(proposal_id, f"could not check the release: {type(exc).__name__}")
+            raise
+        with self._conn:
+            cur = self._conn.execute(
+                "UPDATE proposals SET state = 'approved', decided_at = ?, approved_until = ? "
+                "WHERE id = ? AND state = 'applying'", (now(), approval_window(), proposal_id))
+            if cur.rowcount != 1:
+                raise RuntimeError("proposal state changed during approval")
+            record: dict[str, Any] = {
+                "proposal": proposal_id, "kind": "release", "method": method, "ticket": rel.get("ticket"),
+                "pull_request": rel.get("pull_request"), "repo": rel["repo"], "sha": rel["sha"],
+                "environment": rel["environment"], "production": production, "artifacts": rel["artifacts"],
+                "verified_reviewer": self.verified, "human_verified": self.human_verified}
+            if self.signer is not None:
+                record.update(self.signer.audit())
+            if solo:
+                record["same_account"] = solo
+            audit(self._conn, self.reviewer, "approve", record)
+        github = answer_gates(self._conn, proposal_id, "approved",
+                              f"Approved in CommitGuard ({proposal_id}) by {self.reviewer}", gate)
+        return {"proposal_id": proposal_id, "state": "approved", "kind": "release", "environment": rel["environment"],
+                "sha": rel["sha"], "artifacts": rel["artifacts"], "use_within_seconds": 900, "github": github,
+                "reviewer": self.reviewer, "reviewer_verified": self.verified, "human_verified": self.human_verified}
+
     def _verify_landed(self, issue_id: str, changes: dict) -> None:
         """Re-read after writing: GitHub silently drops assignee and label changes from an
         account without triage access, and an answered write isn't proof it took effect."""
@@ -792,14 +898,29 @@ class ReviewerClient:
             self._conn.execute("UPDATE proposals SET decided_at = ? WHERE id = ?", (now(), proposal_id))
             audit(self._conn, self.reviewer, "reject",
                   {"proposal": proposal_id, "issue": row["issue_id"], "reason": reason[:500]})
-        return {"proposal_id": proposal_id, "state": "rejected", "reviewer": self.reviewer,
-                "human_verified": self.human_verified}
+        out = {"proposal_id": proposal_id, "state": "rejected", "reviewer": self.reviewer,
+               "human_verified": self.human_verified}
+        if row["kind"] == "release":
+            from .release_gate import answer_gates
+            gate = None
+            try:
+                gate = self.release_gate()
+            except (PermissionError, ValueError, OSError):
+                pass  # answer_gates records that GitHub couldn't be told
+            out["github"] = answer_gates(self._conn, proposal_id, "rejected",
+                                         f"Rejected in CommitGuard by {self.reviewer}", gate)
+        return out
 
     def reconcile(self, proposal_id: str) -> dict:
         """For a proposal stuck in 'applying' after a crash: compare the tracker with the change."""
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
         if row is None or row["state"] != "applying":
             raise ValueError("only proposals stuck in 'applying' can be reconciled")
+        if row["kind"] == "release":
+            # Approving a release writes nothing outside CommitGuard before it is recorded, so a
+            # release stuck in 'applying' was never approved: it goes back to pending, re-signed.
+            self._release(proposal_id, "reconciled: approval didn't finish")
+            return {"proposal_id": proposal_id, "state": "pending"}
         self._check_same_tracker(row)  # never judge a proposal by an issue on another host
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}

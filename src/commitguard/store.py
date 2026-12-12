@@ -66,6 +66,22 @@ CREATE TABLE IF NOT EXISTS reads (
     at TEXT NOT NULL,
     PRIMARY KEY (agent_id, audience)
 );
+CREATE TABLE IF NOT EXISTS release_gates (
+    run_id INTEGER NOT NULL,
+    environment TEXT NOT NULL,
+    proposal_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    sha TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'waiting',
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (run_id, environment)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS release_gates_one_run_per_proposal ON release_gates (proposal_id);
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    delivery TEXT PRIMARY KEY,
+    body_sha256 TEXT NOT NULL UNIQUE,
+    at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     at TEXT NOT NULL,
@@ -100,11 +116,42 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     have = {r[1] for r in conn.execute("PRAGMA table_info(proposals)")}
-    for column in ("agent_principal", "leak_sources", "decision_nonce"):
+    for column in ("agent_principal", "leak_sources", "decision_nonce", "kind", "approved_until"):
         if column not in have:  # databases created by older versions
             conn.execute(f"ALTER TABLE proposals ADD COLUMN {column} TEXT")  # noqa: S608 - fixed names
     conn.commit()
     return conn
+
+
+def key_hashes_from_env(var: str) -> dict[str, str]:
+    """``name=<sha256 hex of its key>,...`` from an environment variable: {hash: name}.
+    Only hashes are configured; keys are never stored."""
+    import re as _re
+    keys: dict[str, str] = {}
+    for item in os.environ.get(var, "").split(","):
+        if not item.strip():
+            continue
+        name, sep, digest = item.strip().partition("=")
+        digest = digest.strip().lower()
+        if not sep or not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name.strip()) or len(digest) != 64 \
+                or any(c not in "0123456789abcdef" for c in digest):
+            raise ValueError(f"{var} entries look like name=<64 hex characters>")
+        keys[digest] = name.strip()
+    return keys
+
+
+def name_for_key(keys: dict[str, str], authorization: str | None) -> str | None:
+    """Whose bearer key this is, or None. Compares hashes in constant time."""
+    import hashlib
+    import hmac
+    if not authorization or not authorization.startswith("Bearer "):
+        return None
+    digest = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
+    found = None
+    for known, name in keys.items():
+        if hmac.compare_digest(known, digest):
+            found = name
+    return found
 
 
 def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, Any]) -> None:
@@ -222,11 +269,12 @@ def prepare_comment(body: str) -> str:
 class AgentClient:
     """Everything an agent is allowed to do. Nothing more."""
 
-    def __init__(self, conn: sqlite3.Connection, tracker: AgentTracker, agent_id: str):
+    def __init__(self, conn: sqlite3.Connection, tracker: AgentTracker, agent_id: str, releases: Any = None):
         self._conn = conn
         self._tracker = tracker
         self.agent_id = agent_id
         self._principal: str | None = None
+        self._releases = releases  # a releases.ReleaseReader (GET only), or None
 
     # ---- leak guard memory -------------------------------------------------------
     # Every place this agent has read from, kept in the database for LEAK_MEMORY_HOURS so
@@ -362,6 +410,36 @@ class AgentClient:
             raise
         return {"proposal_id": pid, "issue_id": key, "state": "pending", "expires_in_days": PROPOSAL_TTL_DAYS,
                 "note": "Queued for human review. Nothing on the issue has changed."}
+
+    def propose_release(self, repo: str, environment: str, sha: str, ref: str | None, artifacts: list,
+                        rationale: str, evidence: list[str], required_checks: list | None = None,
+                        ticket: str | None = None, pull_request: int | None = None, run_id: str = "") -> dict:
+        """File a release proposal: read-only checks (the ref's head and the commit's checks),
+        then a pending proposal for a person. Nothing is deployed, and nothing here can deploy."""
+        from .releases import file_release
+        if self._releases is None:
+            raise PermissionError("releases aren't set up on this server (COMMITGUARD_GITHUB_TOKEN and "
+                                  "COMMITGUARD_GITHUB_REPOS are needed)")
+        # What the agent reads to check a release is part of a repository: the leak guard remembers it.
+        try:
+            owner, name = repo.lower().split("/", 1)
+            fn = getattr(self._tracker, "repo_audience", None)
+            if fn is not None and f"{owner}/{name}" in self._releases.repos:
+                self.remember(fn(owner, name))
+        except ValueError:
+            pass  # file_release refuses a malformed repo below
+        principal = None
+        if getattr(self._tracker, "principal", None) is not None:
+            principal = self._required_principal()
+        else:
+            principal = self._releases.principal()
+            if not principal:
+                raise ValueError("couldn't confirm which GitHub account the agent's token belongs to; "
+                                 "nothing was filed, try again")
+        return file_release(self._conn, self._releases, requester_kind="agent", requester=self.agent_id,
+                            repo=repo, env=environment, sha=sha, ref=ref, artifact_list=artifacts,
+                            checks=required_checks, rationale=rationale, evidence=evidence, ticket_id=ticket,
+                            pr=pull_request, principal=principal, run_id=run_id)
 
     def _check_caps(self, key: str) -> None:
         def count(where: str, *args: str) -> int:

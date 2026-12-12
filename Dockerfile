@@ -37,6 +37,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 # run id (always fresh). Without it the build cache replays the first day's upgrade forever, and Debian
 # fixes released later never reach the image.
 ARG SECURITY_REFRESH=unset
+# openssh-client is unpinned on purpose: this layer exists to take Debian's latest security fixes,
+# and an exact version pin would break the build at the next Debian point release.
+# hadolint ignore=DL3008
 RUN echo "Debian security updates, refresh ${SECURITY_REFRESH}" \
     && apt-get update \
     && apt-get upgrade -y --no-install-recommends \

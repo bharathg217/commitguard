@@ -240,8 +240,9 @@ def create_enrollment(passkeys_file: str, name: str, now: float | None = None) -
         path = os.path.join(folder, entry)
         try:
             with open(path, encoding="utf-8") as f:
-                if json.load(f).get("expires", 0) < now:
-                    os.remove(path)
+                expired = json.load(f).get("expires", 0) < now
+            if expired:  # removed after closing: Windows can't delete an open file
+                os.remove(path)
         except (OSError, ValueError, AttributeError):
             continue
     raw = base64.b32encode(secrets.token_bytes(15)).decode()  # 120 bits, easy to type

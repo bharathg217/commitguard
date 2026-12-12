@@ -63,7 +63,8 @@ def test_mcp_over_http_lists_only_safe_tools(client):
     sid = initialize(client)
     r = rpc(client, "tools/list", id_=2, session=sid)
     names = {t["name"] for t in r.json()["result"]["tools"]}
-    assert names == {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals"}
+    assert names == {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals",
+                     "propose_release"}
 
 
 def test_tool_calls_are_counted_in_metrics(client):
