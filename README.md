@@ -15,7 +15,7 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 
 ## What it does
 
-- **No tool changes a commitment.** The agent gets `search_issues`, `get_issue`, `add_comment`, `propose_update` and `list_my_proposals`. There is no assign, close or edit tool, and CommitGuard's own HTTP client refuses those calls even though tracker tokens allow them.
+- **No tool changes a commitment.** The agent gets `search_issues`, `get_issue`, `add_comment`, `propose_update`, `list_my_proposals` and `propose_release` (which only reads GitHub and files a release for a person to approve). There is no assign, close or edit tool, and CommitGuard's own HTTP client refuses those calls even though tracker tokens allow them.
 - **Proposals, not edits.** A change to owner, due date, status or title becomes a proposal with a rationale and evidence. The agent keeps working; a person approves or rejects later.
 - **Approval is checked against what the agent saw.** If the issue changed after the proposal (state, title, assignees, labels, Jira status), approval is refused. Neither GitHub nor Jira offers conditional issue updates, so a short window between the re-check and the write remains.
 - **Leak guard.** For 24 hours, CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) each agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs a signed-off acknowledgement. It sees only what the agent read through CommitGuard.
@@ -24,6 +24,8 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 - **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID, PIN or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored; it expires after 15 minutes and is retired after any failed attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself. A FIDO2 security key's signature records whether the key was touched; CommitGuard refuses one made without a touch.
 - **Batch approval.** One signature can approve up to 50 proposals you reviewed together (`commitguard approve --batch ID ID ... --sign-with KEY`). The signature names every proposal with its digest (batches need SSH signing; passkeys confirm one proposal each), and each proposal then goes through every check a single approval does. Proposals with a leak flag (held comments, titles written after a private read) are refused in a batch and need their own decision. One refusal doesn't stop the rest, and the result lists each proposal.
 - **Passkey approvals (optional).** With `pip install 'commitguard-mcp[passkeys]'`, the review-server serves a review page where you approve or reject from any phone or browser with Face ID, a fingerprint, Windows Hello, an Android screen lock or a security key. Each confirmation requires user verification and covers the same thing an SSH signature does: one decision on one proposal exactly as stored, single-use, for 15 minutes. Enrolling a passkey needs a one-time code shown only on the broker's terminal. Passkey decisions are one proposal at a time (batch approval needs an SSH signature), and a passkey alone never allows approval from the agent's own tracker account. See [docs/PASSKEYS.md](docs/PASSKEYS.md), including what that does and doesn't stop.
+
+- **Release gate (new).** One person's approval deploys a release, bound to the environment, commit, artifact digests and check results. Approval and the deploy both re-read GitHub, and anything different refuses the release. Production is never approved in a batch or by policy. Works with GitHub's custom deployment protection rules, and on every plan with a gate step in the workflow. See [Release gate](#release-gate).
 
 Every allow-or-deny decision is plain code, not a model. Proposal text shown to reviewers is written by the agent: read it as untrusted.
 
@@ -137,6 +139,18 @@ A [passkey](docs/PASSKEYS.md) confirmation doesn't allow same-account approval, 
 
 One account means the agent's tracker token can also do anything you can on the tracker. That is safe only when the agent can't read its token, so use one account only with a [broker](docs/BROKER.md).
 
+## Release gate
+
+A release proposal names the target environment, repository, exact commit SHA (and the ref that must still point at it), artifact digests (`registry/name@sha256:...`), the required checks with their conclusions when it was filed, and who asked (an agent, a pipeline or a GitHub deployment). The proposal digest covers all of it, so an SSH-signed or passkey decision approves exactly that.
+
+- **Checked twice.** At approval, and again when the deploy claims the approval, CommitGuard re-reads GitHub: the ref still points at the commit, every required check is still green on it, and no check on it is red. The claim must name the same repository, environment, commit and digests, within 15 minutes, once. A swapped build, a new commit, a re-run that turned red or another environment refuses the release for good (new nonce, audited, any waiting GitHub run rejected).
+- **Production needs a person.** Every environment is production unless listed in `COMMITGUARD_RELEASE_NONPROD_ENVS` (names containing `prod` always are). Production releases need a signed or passkey decision of their own: never an unsigned approval, a batch or policy auto-approval. Non-production environments can be batch-approved, or auto-approved by `COMMITGUARD_RELEASE_AUTO_APPROVE` after the same checks.
+- **GitHub Actions, two ways.** As a [custom deployment protection rule](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/create-custom-protection-rules) (a GitHub App: the review-server checks the webhook's HMAC signature, drops replays, files the proposal and approves or rejects the run when a person decides). GitHub's custom rules are in public preview, and work in public repositories on every plan but need GitHub Enterprise for private ones. On every plan, a gate step (`commitguard release wait`, or the composite action in [`release-gate/`](release-gate/action.yml)) files the release, waits for the decision, claims it and outputs the approved SHA and digest for the deploy step, failing closed on any mismatch.
+- **Agents only propose.** `propose_release` reads the ref and checks with GET requests only and files a pending proposal; nothing on the agent side can approve, claim or answer GitHub.
+- **One audit chain.** Ticket, pull request, commit, release proposal, decision and deploy are linked; `commitguard release trail ENG-12` prints them.
+
+The workflow step is cooperative: whoever can edit a workflow can leave it out, unless the deploy credentials are only reachable by the gated job. Setup, guarantees, limits and plan details: [docs/RELEASES.md](docs/RELEASES.md). The release gate has been tested against a fake of GitHub's API, not against live GitHub.
+
 ## How it compares
 
 | | What it controls | Where it's enforced | Human approval | Notes |
@@ -180,6 +194,13 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 | `COMMITGUARD_PASSKEYS` | none | review-server: the allowed-passkeys file; turns on the passkey review page (needs the `passkeys` extra) |
 | `REVIEW_RP_ID`, `REVIEW_ORIGIN` | none | Required with passkeys: the page's host name and its exact origin (`https://`, or `http://localhost`) |
 | `COMMITGUARD_COMMENT_TRIGGERS` | none | Extra bot triggers to refuse in comments, comma-separated |
+| `COMMITGUARD_RELEASE_NONPROD_ENVS` | none | Environments that are not production (every other one is; names containing `prod` always are) |
+| `COMMITGUARD_RELEASE_REQUIRED_CHECKS` | none | Checks every release needs green (`APP_SLUG/NAME` or `NAME`), comma-separated |
+| `COMMITGUARD_RELEASE_AUTO_APPROVE` | none | Non-production environments approved by policy after every check; a production one is an error |
+| `COMMITGUARD_GITHUB_APP_ID`, `COMMITGUARD_GITHUB_APP_KEY_FILE` | none | review-server: the GitHub App that answers deployment protection rules and reads checks |
+| `COMMITGUARD_GITHUB_WEBHOOK_SECRET` (or `_FILE`) | none | review-server: turns on `/github/webhook`; at least 20 characters |
+| `COMMITGUARD_PIPELINE_KEYS` | none | review-server: `name=<sha256 of key>,...` for pipelines' `/releases` calls |
+| `COMMITGUARD_PIPELINE_KEY` | none | In the workflow: the key `commitguard release wait` sends |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | HTTP listen address. Any other address needs agent keys, or `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` when something in front authenticates every request |
 | `COMMITGUARD_ALLOWED_HOSTS` | `localhost,localhost:*,127.0.0.1,127.0.0.1:*` | HTTP Host headers answered (DNS-rebinding protection). Setting it replaces the default; include ports, or use `name:*` |
@@ -202,12 +223,14 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 - GitHub Enterprise Server, GHE.com and Jira Data Center are tested against fakes, not live servers (see [Supported trackers](#supported-trackers)). Agent comments on GitHub Enterprise Server and GHE.com assume they render Markdown as github.com does (the code block CommitGuard relies on is GitHub Flavored Markdown on all of them).
 - One server talks to one GitHub host and one Jira site. Jira Cloud account ids are the same on every Atlassian site, so for Jira Cloud the check that a reviewer is set up for the proposal's tracker can't tell two Cloud sites apart; point the agent and the reviewer at the same `COMMITGUARD_JIRA_URL`.
 - On GitHub Enterprise Server, reading a "public" repository and then commenting in a private one on the same server is held, although everyone who can read the private repository can read the public one: the leak guard errs towards holding.
+- Release gate: the workflow step only gates workflows that run it; digests are compared as the deploy reports them, not read from the registry; GitHub's custom protection rules are a public preview and need GitHub Enterprise for private repositories; tested against fakes, not live GitHub ([details](docs/RELEASES.md#what-isnt)).
 - Not yet: creating issues, labels and milestones beyond the conventions above, GitHub Projects fields, Jira custom fields.
 
 ## More
 
 - [docs/BROKER.md](docs/BROKER.md): the secure deployment for coding agents, step by step
 - [docs/PASSKEYS.md](docs/PASSKEYS.md): approving from a phone or browser with a passkey
+- [docs/RELEASES.md](docs/RELEASES.md): the release gate, both GitHub Actions paths, guarantees and limits
 - [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md): what is protected, from whom, and what isn't
 - [docs/ENGINEERING.md](docs/ENGINEERING.md): CI gates, fuzzing, evals, supply chain, monitoring
 - [SECURITY.md](SECURITY.md): reporting a vulnerability and past reviews
