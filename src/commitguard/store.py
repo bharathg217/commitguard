@@ -117,8 +117,8 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
 # Control, zero-width, bidi and Unicode line-break characters: refused in all agent text.
 # U+0085/U+2028/U+2029 start a new line for some bots (JavaScript regexes), and invisible
 # characters (U+2060-2064, U+FEFF) can hide a command at the start of a line.
-_CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e"
-                      r"\u2060-\u2064\u2066-\u2069\ufeff]")
+_CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u115f\u1160\u180e"
+                      r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0]")
 # A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
 # 24 hex characters, or "<digits>:<uuid>".
 _OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
@@ -132,9 +132,9 @@ _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
 # An address someone could visit: after a private read, a comment carrying one is held,
 # even though GitHub shows agent text as inert code (a person or a bot could still follow it).
 # Checked on the text with HTML entities decoded.
-_LINK = re.compile(r"[a-z][a-z0-9+.\-]*:[/\\]|(?:^|[\s(<\[\"'])(?://|\\\\)\S|\bwww\.|"
+_LINK = re.compile(r"(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]*:[/\\]|(?:^|[\s(<\[\"'])(?://|\\\\)\S|\bwww\.|"
                    r"\b(?:mailto|data|javascript|tel|https?):|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.IGNORECASE)
-_BARE_EMAIL = re.compile(r"[^\s@]+@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]+")
+_BARE_EMAIL = re.compile(r"(?<![^\s@])[^\s@]+@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]+")
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
                     r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
                     r"\.[A-Za-z]{2,}(?![A-Za-z0-9\-]|\.[A-Za-z0-9])")
@@ -180,7 +180,9 @@ def validate_changes(changes: dict) -> dict[str, str]:
 
 
 def _has_address(body: str) -> bool:
-    text = html.unescape(unicodedata.normalize("NFKC", body))
+    text = html.unescape(html.unescape(unicodedata.normalize("NFKC", body)))  # double-encoded too
+    # Drop combining and format characters, and read ideographic full stops as dots.
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Cf")).replace("\u3002", ".")
     return bool(_LINK.search(text) or _EMAIL.search(text) or _BARE_EMAIL.search(text))
 
 

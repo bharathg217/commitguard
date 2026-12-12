@@ -20,6 +20,7 @@ import time
 import uuid
 from typing import Any
 
+from . import sshsig
 from .store import audit, now
 from .trackers import (
     _NAME,
@@ -143,6 +144,8 @@ def verify_signed(signers_file: str, message: bytes, signature: str) -> str | No
     key = _signature_key(signature)
     if key is None or key not in _listed_keys(signers_file):
         return None
+    if sshsig.verifies(signature, SIGNATURE_NAMESPACE, message) is False:
+        return None  # a forgery: refused in microseconds, before any ssh-keygen runs
     keygen = _ssh_keygen()
     with tempfile.TemporaryDirectory() as d:
         sig = os.path.join(d, "message.sig")
@@ -168,7 +171,14 @@ def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: 
     if age > DECISION_LIFETIME_SECONDS or age < -60:
         raise PermissionError("this signed decision has expired (they last 15 minutes); sign it again")
     key = _signature_key(armored)
-    if key is None or key not in _listed_keys(signers_file) or not _principals(signers_file, armored):
+    if key is None or key not in _listed_keys(signers_file):
+        raise PermissionError("the signature is not from a key in the allowed signers file")
+    message = decision_message(decision, proposal_id, digest, signed_at)
+    if sshsig.verifies(armored, SIGNATURE_NAMESPACE, message) is False:
+        # Checked in-process first: a forged signature (even one carrying a real public key)
+        # never starts ssh-keygen, so a flood of them can't delay a real approval.
+        raise PermissionError("the signature does not match this decision on this proposal")
+    if not _principals(signers_file, armored):
         raise PermissionError("the signature is not from a key in the allowed signers file")
     signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest, signed_at), armored)
     if signer is None:
@@ -308,7 +318,8 @@ class ReviewerClient:
         if expire:
             self.expire_stale()
         raw = list(self._conn.execute(
-            "SELECT * FROM proposals WHERE state IN ('pending', 'applying') ORDER BY created_at"))
+            "SELECT * FROM proposals WHERE (state = 'applying' OR (state = 'pending' AND"
+            " (expires_at IS NULL OR expires_at >= ?))) ORDER BY created_at", (now(),)))
         rows = [dict(r, digest=proposal_digest(r)) for r in raw]
         for r in rows:
             for k in ("changes", "before", "evidence"):
