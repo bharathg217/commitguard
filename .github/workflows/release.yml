@@ -11,6 +11,9 @@ name: release
 on:
   push:
     tags: ["v*"]
+  # tag-release.yml dispatches this on the new tag after a version bump is merged. Run on any ref
+  # other than a v* tag, the build job's "tag must match the package version" check stops it.
+  workflow_dispatch:
 
 permissions:
   contents: read

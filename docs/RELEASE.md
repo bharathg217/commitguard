@@ -2,10 +2,10 @@
 
 ## Cut a release
 
-1. Bump the version in `pyproject.toml` and `src/commitguard/__init__.py` (they must match; the release checks).
+1. On a branch, bump the version in `pyproject.toml` and `src/commitguard/__init__.py` (they must match), plus the image tags in `docs/CLIENTS.md`.
 2. If dependencies changed: `make lock` and commit `requirements.lock`.
-3. `make check` locally, then commit (signed) and push to `main`. Wait for `ci` to go green (Linux and Windows). For macOS, either wait for the nightly run or start `ci` by hand (Actions → ci → Run workflow), which runs every OS.
-4. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+3. Open a pull request. CI must pass and the change needs a review.
+4. Merge it. That is the release decision, one tap in the GitHub app or on the web. `tag-release.yml` then sees the new version, creates tag `vX.Y.Z` on the merged commit and starts `release.yml` on it. No one tags by hand. Pushing a signed tag yourself still works the same way.
 5. The `release` workflow then:
    - runs the CI gate again on the tagged commit, on Linux (the commit already passed Linux and Windows on `main`, and macOS nightly or on a manual run, so a runner shortage on one OS can't block a release);
    - builds the wheel and sdist once, writes `SHA256SUMS` and a CycloneDX SBOM, and signs SLSA build provenance;
