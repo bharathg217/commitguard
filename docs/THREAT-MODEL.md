@@ -33,6 +33,7 @@ Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a ma
 - **Reviewer judgement:** the rationale and evidence are written by the agent and can be persuasive. Reviewers should read the diff and before-values first.
 - **Race window:** a human edit landing between approval's re-check and its write isn't detected.
 - **Audit integrity:** the audit log lives in the broker's database; protect the broker host.
+- **Key policy isn't verified:** an SSH signature proves which key signed, not that the key required Touch ID or a PIN. The operator chooses keys that do; `allowed_signers` should list only those.
 - **The signing prompt:** it doesn't show which proposal is being signed. A process that can reach the signing agent can ask for a signature at a moment you expect one.
 - **Unauthenticated health endpoints:** `/healthz`, `/readyz` and `/metrics` answer without a key; metrics show call counts by outcome.
 

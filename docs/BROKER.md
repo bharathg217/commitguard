@@ -75,6 +75,6 @@ commitguard approve p_123 --remote http://127.0.0.1:8090 --sign-with ~/path/to/k
 commitguard reject  p_456 --remote http://127.0.0.1:8090 --sign-with ~/path/to/key.pub --reason "not done"
 ```
 
-Without a signature the review-server shows only ids, issues, agents, field names, states and digests: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored. It can't be reused for another proposal or the other decision, after the proposal changes, or after any refused attempt. A signed listing request is valid for 5 minutes.
+Without a signature the review-server shows only ids, issues, agents, field names, states and digests: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored. It expires after 15 minutes, and can't be reused for another proposal or the other decision, after the proposal changes, or after any refused attempt. A signed listing request is valid for 5 minutes.
 
 Approving from GitHub or Jira itself (reply on the issue, verified by a workflow holding the reviewer token) is on the roadmap. It will use the same signatures, because a plain comment can be posted by anything holding your GitHub login.

@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess  # noqa: S404 - runs ssh-keygen with fixed argument lists, never a shell
 import tempfile
+import time
 import uuid
 from typing import Any
 
@@ -53,8 +54,19 @@ def proposal_digest(row: Any) -> str:
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
-def decision_message(decision: str, proposal_id: str, digest: str) -> bytes:
-    return f"commitguard-decision:v1:{decision}:{proposal_id}:{digest}".encode()
+DECISION_LIFETIME_SECONDS = 900  # a signed decision is good for 15 minutes
+
+
+def decision_message(decision: str, proposal_id: str, digest: str, signed_at: int) -> bytes:
+    return f"commitguard-decision:v2:{decision}:{proposal_id}:{digest}:{signed_at}".encode()
+
+
+def _split_signature(signature: str) -> tuple[int | None, str]:
+    """Signed decisions travel as 't=<unix time>' on the first line, then the SSH signature."""
+    head, _, rest = (signature or "").partition("\n")
+    if head.startswith("t=") and head[2:].isascii() and head[2:].isdigit() and len(head) <= 14:
+        return int(head[2:]), rest
+    return None, signature or ""
 
 
 def _ssh_keygen() -> str:
@@ -80,7 +92,8 @@ def sign_bytes(message: bytes, key_path: str) -> str:
 
 
 def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -> str:
-    return sign_bytes(decision_message(decision, proposal_id, digest), key_path)
+    signed_at = int(time.time())
+    return f"t={signed_at}\n" + sign_bytes(decision_message(decision, proposal_id, digest, signed_at), key_path)
 
 
 def verify_signed(signers_file: str, message: bytes, signature: str) -> str | None:
@@ -105,12 +118,15 @@ def verify_signed(signers_file: str, message: bytes, signature: str) -> str | No
 
 def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
     """Return the signer's name from allowed_signers, or raise PermissionError."""
-    if not signature or "BEGIN SSH SIGNATURE" not in signature or len(signature) > 8000:
+    signed_at, armored = _split_signature(signature)
+    if signed_at is None or "BEGIN SSH SIGNATURE" not in armored or len(armored) > 8000:
         raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
-    keygen_names = _principals(signers_file, signature)
-    if not keygen_names:
+    age = time.time() - signed_at
+    if age > DECISION_LIFETIME_SECONDS or age < -60:
+        raise PermissionError("this signed decision has expired (they last 15 minutes); sign it again")
+    if not _principals(signers_file, armored):
         raise PermissionError("the signature is not from a key in the allowed signers file")
-    signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest), signature)
+    signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest, signed_at), armored)
     if signer is None:
         raise PermissionError("the signature does not match this decision on this proposal")
     return signer

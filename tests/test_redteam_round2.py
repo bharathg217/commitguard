@@ -206,3 +206,26 @@ def test_moving_a_closed_issue_back_to_in_progress_reopens_it(tmp_path):
     r.approve(pid)
     [(_, _, body)] = [s for s in FakeGH.sent if s[0] == "PATCH"]
     assert body["state"] == "open"
+
+
+# --- round 3 (three other models agreed): a captured signature lasted until decided ---
+@needs_ssh
+def test_signed_decisions_expire_and_their_time_cannot_be_edited(signed, monkeypatch):
+    from commitguard import review
+    conn = signed["conn"]
+    pid = AgentClient(conn, SqliteAgentTracker(conn), "bot").propose(
+        "ENG-101", {"status": "done"}, "merged", ["pr/1"], "r1")["proposal_id"]
+    r = ReviewerClient(conn, SqliteReviewerTracker(conn), "x")
+    sig = sign_decision("approve", pid, r.digest(pid), signed["human"])
+    stamp = int(sig.split("\n", 1)[0][2:])
+    edited = f"t={stamp + 3600}\n" + sig.split("\n", 1)[1]
+    with pytest.raises(PermissionError):
+        r.approve(pid, signature=edited)  # moved into the future: refused (and doesn't match)
+    later = stamp + review.DECISION_LIFETIME_SECONDS + 1
+    monkeypatch.setattr(review.time, "time", lambda: later)
+    with pytest.raises(PermissionError, match="expired"):
+        r.approve(pid, signature=sig)
+    monkeypatch.setattr(review.time, "time", lambda: later)
+    fresh_time = f"t={later}\n" + sig.split("\n", 1)[1]
+    with pytest.raises(PermissionError, match="does not match"):
+        r.approve(pid, signature=fresh_time)  # re-dated by hand: the signature covers the time
