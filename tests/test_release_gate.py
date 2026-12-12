@@ -1002,3 +1002,23 @@ def test_cli_refuses_a_production_release_in_a_batch_before_signing(env, monkeyp
     with pytest.raises(SystemExit):
         cli.main()
     assert "never approved in a batch" in capsys.readouterr().err
+
+
+@needs_ssh
+def test_github_is_answered_with_its_own_spelling_of_the_environment(env, monkeypatch):
+    b = Broker(env, monkeypatch)
+    pid = b.hook(payload(environment="Production")).json()["proposal_id"]
+    rel = json.loads(env.conn.execute("SELECT changes FROM proposals WHERE id = ?", (pid,)).fetchone()[0])["release"]
+    assert rel["environment"] == "production"
+    passkey_approve(env, pid)
+    assert env.gh.reviews[-1][2]["environment_name"] == "Production"
+
+
+def test_one_proposal_answers_one_run(env):
+    import sqlite3
+    pid = propose(env)
+    env.conn.execute("INSERT INTO release_gates (run_id, environment, proposal_id, repo, sha, state, created_at) "
+                     "VALUES (1, 'production', ?, 'acme/app', ?, 'waiting', 'x')", (pid, SHA1))
+    with pytest.raises(sqlite3.IntegrityError):
+        env.conn.execute("INSERT INTO release_gates (run_id, environment, proposal_id, repo, sha, state, created_at) "
+                         "VALUES (2, 'production', ?, 'acme/app', ?, 'waiting', 'x')", (pid, SHA1))

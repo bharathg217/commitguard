@@ -325,6 +325,7 @@ def handle_protection_rule(conn: sqlite3.Connection, gate: ReleaseGate, payload:
     owner, name = repo_name(full, gate.repos)
     run_id = _callback_run(gate, payload.get("deployment_callback_url"), owner, name)
     env = environment(payload.get("environment"))
+    github_env = str(payload.get("environment"))  # validated above; GitHub's own spelling, for its callback
     sha = commit_sha(payload.get("sha"))
     raw_ref = payload.get("ref")
     ref = git_ref(raw_ref) if isinstance(raw_ref, str) and raw_ref.startswith("refs/") else None
@@ -352,22 +353,26 @@ def handle_protection_rule(conn: sqlite3.Connection, gate: ReleaseGate, payload:
                                  evidence=[f"{gate.site.host}/{owner}/{name}/actions/runs/{run_id}"],
                                  run_id=str(run_id), allow_no_artifacts=True, audit_actor="github-webhook")
         except (ValueError, PermissionError) as exc:
-            gate.review_deployment(owner, name, run_id, env, "rejected",
+            gate.review_deployment(owner, name, run_id, github_env, "rejected",
                                    f"CommitGuard couldn't file this release: {exc}"[:1000])
             with conn:
                 audit(conn, "github-webhook", "github_deployment_reviewed",
                       {"run": run_id, "environment": env, "state": "rejected", "reason": str(exc)[:300]})
             return {"rejected": str(exc)[:300], "run_id": run_id}
         linked = filed["proposal_id"]
-    with conn:
-        conn.execute("INSERT INTO release_gates (run_id, environment, proposal_id, repo, sha, state, created_at) "
-                     "VALUES (?, ?, ?, ?, ?, 'waiting', ?) ON CONFLICT(run_id, environment) DO UPDATE SET "
-                     "proposal_id = excluded.proposal_id, sha = excluded.sha, state = 'waiting'",
-                     (run_id, env, linked, f"{owner}/{name}", sha, now()))
-        audit(conn, "github-webhook", "github_deployment_waiting",
-              {"proposal": linked, "run": run_id, "environment": env, "sha": sha})
     try:
-        gate.review_deployment(owner, name, run_id, env, None,
+        with conn:
+            conn.execute("INSERT INTO release_gates (run_id, environment, proposal_id, repo, sha, state, created_at) "
+                         "VALUES (?, ?, ?, ?, ?, 'waiting', ?) ON CONFLICT(run_id, environment) DO UPDATE SET "
+                         "proposal_id = excluded.proposal_id, sha = excluded.sha, state = 'waiting'",
+                         (run_id, github_env, linked, f"{owner}/{name}", sha, now()))
+            audit(conn, "github-webhook", "github_deployment_waiting",
+                  {"proposal": linked, "run": run_id, "environment": env, "sha": sha})
+    except sqlite3.IntegrityError:
+        # Another run was linked to that proposal at the same moment: one proposal answers one run.
+        raise RuntimeError("another run was just linked to the same proposal; redeliver this webhook") from None
+    try:
+        gate.review_deployment(owner, name, run_id, github_env, None,
                                f"Waiting for a person to approve CommitGuard release proposal {linked}.")
     except Exception:  # noqa: BLE001, S110 - a status report is informational only
         pass

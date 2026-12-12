@@ -76,6 +76,7 @@ CREATE TABLE IF NOT EXISTS release_gates (
     created_at TEXT NOT NULL,
     PRIMARY KEY (run_id, environment)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS release_gates_one_run_per_proposal ON release_gates (proposal_id);
 CREATE TABLE IF NOT EXISTS webhook_deliveries (
     delivery TEXT PRIMARY KEY,
     body_sha256 TEXT NOT NULL UNIQUE,
