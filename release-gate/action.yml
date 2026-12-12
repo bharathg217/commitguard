@@ -1,0 +1,73 @@
+name: CommitGuard release gate
+description: >-
+  Files a release proposal with your CommitGuard review-server, waits until a person approves or
+  rejects it, then claims the approval. Fails the job unless the approval names exactly this
+  repository, environment, commit and artifact digests. See docs/RELEASES.md.
+inputs:
+  review-server:
+    description: The review-server URL (https)
+    required: true
+  pipeline-key:
+    description: This pipeline's CommitGuard key (store it as a secret)
+    required: true
+  environment:
+    description: Target environment, e.g. production
+    required: true
+  artifacts:
+    description: Artifact digests, one per line (sha256:<hex> or NAME@sha256:<hex>)
+    required: true
+  checks:
+    description: Required check names, one per line (NAME or APP/NAME)
+    required: false
+    default: ""
+  ticket:
+    description: Optional ticket this release ships (ENG-12, owner/repo#7)
+    required: false
+    default: ""
+  timeout:
+    description: Seconds to wait for a decision
+    required: false
+    default: "3600"
+  commitguard-version:
+    description: The commitguard-mcp version to install from PyPI (pin it)
+    required: true
+outputs:
+  sha:
+    description: The approved commit SHA
+    value: ${{ steps.gate.outputs.sha }}
+  digest:
+    description: The first approved artifact digest
+    value: ${{ steps.gate.outputs.digest }}
+  artifacts:
+    description: All approved artifacts, as JSON
+    value: ${{ steps.gate.outputs.artifacts }}
+  proposal-id:
+    description: The CommitGuard release proposal id
+    value: ${{ steps.gate.outputs.proposal_id }}
+runs:
+  using: composite
+  steps:
+    - name: Install CommitGuard
+      shell: bash
+      env:
+        CG_VERSION: ${{ inputs.commitguard-version }}
+      run: python3 -m pip install --quiet "commitguard-mcp==${CG_VERSION}"
+    - name: Wait for approval
+      id: gate
+      shell: bash
+      env:
+        COMMITGUARD_PIPELINE_KEY: ${{ inputs.pipeline-key }}
+        CG_SERVER: ${{ inputs.review-server }}
+        CG_ENV: ${{ inputs.environment }}
+        CG_ARTIFACTS: ${{ inputs.artifacts }}
+        CG_CHECKS: ${{ inputs.checks }}
+        CG_TICKET: ${{ inputs.ticket }}
+        CG_TIMEOUT: ${{ inputs.timeout }}
+      run: |
+        set -euo pipefail
+        args=(release wait --remote "$CG_SERVER" --repo "$GITHUB_REPOSITORY" --environment "$CG_ENV"
+              --sha "$GITHUB_SHA" --ref "$GITHUB_REF" --timeout "$CG_TIMEOUT")
+        while IFS= read -r a; do [ -n "$a" ] && args+=(--artifact "$a"); done <<< "$CG_ARTIFACTS"
+        while IFS= read -r c; do [ -n "$c" ] && args+=(--check "$c"); done <<< "$CG_CHECKS"
+        if [ -n "$CG_TICKET" ]; then args+=(--ticket "$CG_TICKET"); fi
+        commitguard "${args[@]}"

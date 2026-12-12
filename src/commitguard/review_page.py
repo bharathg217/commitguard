@@ -96,7 +96,17 @@ function render(data) {
       cb.dataset.id = p.id; head.append(cb); }
     head.append(el("strong", p.id + "  " + p.issue_id));
     card.append(head, el("div", "agent: " + p.agent_id + "   expires: " + p.expires_at, "k"));
+    if (p.kind === "release" && !data.full) card.append(el("div", "RELEASE (sign in to see what ships)", "warn"));
     if (!data.full) { card.append(el("div", "changes: " + p.fields.join(", "), "k")); box.append(card); continue; }
+    if (p.release) {
+      const r = p.release;
+      card.append(el("div", (r.production ? "PRODUCTION RELEASE to " : "Release to ") + r.environment,
+        r.production ? "warn" : "k"));
+      card.append(el("pre", [r.repo + " @ " + r.sha_short + (r.ref ? "  (" + r.ref + ")" : ""),
+        "artifacts: " + r.artifacts_short.join(", "), "checks: " + r.checks,
+        "requested by: " + r.requested_by + (r.ticket ? "   ticket: " + r.ticket : "") +
+        (r.pull_request ? "   PR #" + r.pull_request : "")].join("\n")));
+    }
     card.append(el("div", "Proposed change", "k"), el("pre", JSON.stringify(p.changes, null, 2)));
     card.append(el("div", "Before", "k"), el("pre", JSON.stringify(p.before, null, 2)));
     card.append(el("div", "Rationale (written by the agent: untrusted)", "k"), el("pre", p.rationale));

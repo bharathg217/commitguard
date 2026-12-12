@@ -96,5 +96,5 @@ class Metrics:
             return "\n".join(out) + "\n"
 
 
-TOOLS = {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals"}
+TOOLS = {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals", "propose_release"}
 METRICS = Metrics(TOOLS)

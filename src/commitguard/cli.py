@@ -9,6 +9,9 @@
   commitguard new-agent-key <agent-name>
   commitguard review-server            (the reviewer process of a broker deployment)
   commitguard passkey-enroll --name NAME (one-time code to enroll a passkey at /enroll)
+  commitguard release wait  --remote URL --repo O/R --environment ENV --sha SHA --artifact DIGEST ...
+                            (a pipeline step: file a release, wait for a person, claim it; see docs/RELEASES.md)
+  commitguard release trail <proposal_id | ticket>   (audit chain: ticket -> commit -> release -> decision)
 
 Local mode works on the database directly with this machine's reviewer token. With
 --remote, decisions go to a review-server that holds the token; this machine needs only
@@ -114,7 +117,37 @@ def main() -> None:
             s.add_argument("--batch", nargs="+", metavar="ID",
                            help="approve these proposals with one signature (up to 50; leak-flagged ones "
                                 "are refused and need their own approval)")
+    rel = sub.add_parser("release", help="release gate: wait for approval in a pipeline, or show a trail")
+    rsub = rel.add_subparsers(dest="release_cmd", required=True)
+    rw = rsub.add_parser("wait", help="file a release with a review-server, wait for a person, then claim it")
+    rw.add_argument("--remote", required=True, metavar="URL", help="the review-server")
+    rw.add_argument("--repo", required=True)
+    rw.add_argument("--environment", required=True)
+    rw.add_argument("--sha", required=True)
+    rw.add_argument("--ref", help="refs/heads/BRANCH or refs/tags/TAG that must still point at --sha")
+    rw.add_argument("--artifact", action="append", required=True, metavar="DIGEST",
+                    help="sha256:<hex> or NAME@sha256:<hex>; repeat for several")
+    rw.add_argument("--check", action="append", default=[], metavar="NAME",
+                    help="a required check (NAME or APP/NAME); repeat for several")
+    rw.add_argument("--ticket")
+    rw.add_argument("--pull-request", type=int)
+    rw.add_argument("--rationale", default="")
+    rw.add_argument("--run-id", default=os.environ.get("GITHUB_RUN_ID", ""))
+    rw.add_argument("--timeout", type=int, default=3600, help="seconds to wait for a decision (default 3600)")
+    rw.add_argument("--interval", type=int, default=10, help="seconds between polls (default 10)")
+    rw.add_argument("--file-only", action="store_true",
+                    help="file (or find) the proposal and print its id without waiting or claiming")
+    rt = rsub.add_parser("trail", help="the audit chain for a ticket or a release proposal")
+    rt.add_argument("key", help="a release proposal id, or a ticket (ENG-12, owner/repo#7)")
     args = p.parse_args()
+    if args.cmd == "release":
+        try:
+            result = release_command(args)
+        except (ValueError, PermissionError, LookupError, TimeoutError) as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            raise SystemExit(1) from None
+        print(json.dumps(result, indent=2))
+        return
     if args.cmd == "approve":
         if bool(args.proposal_id) == bool(args.batch):
             p.error("approve takes one proposal id, or --batch with one or more ids")
@@ -215,7 +248,9 @@ def local_command(args) -> Any:
         print(f"Seeded {len(DEMO_ISSUES)} issues into {args.db}")
         return None
     if args.cmd == "review":
-        return ReviewerClient(conn, SqliteReviewerTracker(conn), "viewer").pending()
+        listing = ReviewerClient(conn, SqliteReviewerTracker(conn), "viewer").pending()
+        # A release's machine-derived facts come first; agent-written text is only ever JSON data here.
+        return [{"release": r["release"], **r} if "release" in r else r for r in listing]
     reviewer = ReviewerClient(conn, reviewer_tracker(conn), args.reviewer)
     if getattr(args, "batch", None):
         rows = {r["id"]: r for r in reviewer.pending()}
@@ -241,6 +276,11 @@ def _batch_from(ids: list[str], pending: dict[str, dict], where: str) -> dict[st
     missing = [i for i in ids if i not in pending or pending[i]["state"] != "pending"]
     if missing:
         raise LookupError(f"not pending {where}: {', '.join(missing)}")
+    prod = [i for i in ids if (pending[i].get("release") or {}).get("production") or
+            (pending[i].get("kind") == "release" and "release" not in pending[i])]
+    if prod:
+        raise PermissionError(f"{', '.join(prod)} are production releases (or releases this listing can't show): "
+                              "they are never approved in a batch; approve each on its own")
     leaky = [i for i in ids if pending[i].get("leak_sources")]
     if leaky:
         raise PermissionError(f"{', '.join(leaky)} carry a leak flag and can't be approved in a batch; "
@@ -279,3 +319,65 @@ def remote_command(args) -> Any:
 
 if __name__ == "__main__":
     main()
+
+
+def release_command(args) -> Any:
+    if args.release_cmd == "trail":
+        from .releases import trail
+        return trail(connect(args.db), args.key)
+    return release_wait(args)
+
+
+def _github_output(values: dict[str, str]) -> None:
+    path = os.environ.get("GITHUB_OUTPUT")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as f:
+        for k, v in values.items():
+            if "\n" in v or "\r" in v:
+                raise ValueError("refusing to write a multi-line output")
+            f.write(f"{k}={v}\n")
+
+
+def release_wait(args) -> dict:
+    """File (or find) the release, wait for a person's decision, then claim the approval and
+    check that what comes back is exactly what this step asked for. Fails closed."""
+    from .releases import artifacts, commit_sha, environment
+    key = os.environ.get("COMMITGUARD_PIPELINE_KEY", "").strip()
+    if not key:
+        raise PermissionError("set COMMITGUARD_PIPELINE_KEY (a secret) to this pipeline's key")
+    headers = {"Authorization": f"Bearer {key}"}
+    want = {"repo": args.repo.lower(), "environment": environment(args.environment), "sha": commit_sha(args.sha),
+            "artifacts": artifacts(args.artifact)}
+    payload = {**want, "artifacts": args.artifact, "ref": args.ref, "required_checks": args.check,
+               "ticket": args.ticket, "pull_request": args.pull_request, "run_id": args.run_id,
+               "rationale": args.rationale or None, "evidence": []}
+    filed = _remote(args.remote, "/releases", payload, headers=headers)
+    pid = str(filed.get("proposal_id", ""))
+    if not pid.startswith("p_"):
+        raise ValueError("the review-server didn't return a proposal id")
+    print(f"release proposal {pid}: {want['environment']} {want['sha'][:12]} ({filed.get('state')})", file=sys.stderr)
+    if args.file_only:
+        _github_output({"proposal_id": pid})
+        return {"proposal_id": pid, "state": filed.get("state")}
+    deadline = time.time() + max(1, args.timeout)
+    while True:
+        status = _remote(args.remote, f"/releases/{pid}", headers=headers)
+        state = status.get("state")
+        if state == "approved":
+            break
+        if state not in ("pending", "applying"):
+            raise PermissionError(f"release {pid} is {state}; nothing may be deployed")
+        if time.time() >= deadline:
+            raise TimeoutError(f"no decision on {pid} within {args.timeout} seconds; nothing may be deployed")
+        time.sleep(max(1, args.interval))
+    got = _remote(args.remote, f"/releases/{pid}/claim", {**want, "artifacts": args.artifact}, headers=headers)
+    # Fail closed: the claim must name exactly what this step asked for.
+    if got.get("state") != "released" or got.get("sha") != want["sha"] or \
+            got.get("environment") != want["environment"] or got.get("repo") != want["repo"] or \
+            got.get("artifacts") != want["artifacts"]:
+        raise PermissionError("the review-server's answer doesn't match this release; nothing may be deployed")
+    digests = [a["digest"] for a in want["artifacts"]]
+    _github_output({"proposal_id": pid, "sha": want["sha"], "digest": digests[0],
+                    "artifacts": json.dumps(want["artifacts"], separators=(",", ":"))})
+    return got

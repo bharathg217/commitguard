@@ -20,7 +20,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 
-TOOLS = {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals"}
+TOOLS = {"search_issues", "get_issue", "add_comment", "propose_update", "list_my_proposals", "propose_release"}
 
 
 def server_env(tmp_path, **extra):

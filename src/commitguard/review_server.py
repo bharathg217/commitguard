@@ -24,6 +24,15 @@ Endpoints:
                       The answer lists the result for every proposal. Needs SSH signers:
                       passkey decisions are one proposal at a time, on the review page.
 
+Release gate (see docs/RELEASES.md):
+    POST /github/webhook  GitHub's deployment_protection_rule webhook (X-Hub-Signature-256 checked
+                      with COMMITGUARD_GITHUB_WEBHOOK_SECRET); files or links a release proposal.
+                      A person's decision on it approves or rejects the waiting run.
+    POST /releases, GET /releases/<id>, POST /releases/<id>/claim
+                      a pipeline (Authorization: Bearer <pipeline key>, COMMITGUARD_PIPELINE_KEYS)
+                      files a release, polls it, and claims an approval once, for exactly what was
+                      approved, after GitHub is read again. A pipeline key can't decide anything.
+
 With passkeys (COMMITGUARD_PASSKEYS, REVIEW_RP_ID, REVIEW_ORIGIN; see docs/PASSKEYS.md):
     GET  /review, /enroll           the review page (and the enrollment page)
     POST /passkey/login/options     a sign-in challenge; POST /passkey/login sets a 15-minute
@@ -41,6 +50,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -58,8 +68,9 @@ from .review import (
     verify_decision,
     verify_signed,
 )
-from .store import connect
+from .store import connect, now
 
+_PID = re.compile(r"p_[0-9a-f]{10}", re.ASCII)
 LIST_WINDOW_SECONDS = 300
 SESSION_LIFETIME = 900
 SIGNATURE_CHECKS_AT_ONCE = 4  # ssh-keygen runs at a time; unsigned requests never start one
@@ -74,7 +85,7 @@ def list_message(timestamp: int) -> bytes:
 def _redact(row: dict) -> dict:
     return {"id": row["id"], "issue_id": row["issue_id"], "agent_id": row["agent_id"], "state": row["state"],
             "fields": sorted(row["changes"]), "digest": row["digest"], "expires_at": row["expires_at"],
-            "leak_sources": bool(row.get("leak_sources"))}
+            "leak_sources": bool(row.get("leak_sources")), "kind": row.get("kind") or "issue"}
 
 
 DEFAULT_REVIEW_HOSTS = "localhost,localhost:*,127.0.0.1,127.0.0.1:*"
@@ -149,10 +160,26 @@ def _cookie(headers: dict[str, str], name: str) -> str | None:
     return None
 
 
+def _webhook_secret_from_env() -> bytes | None:
+    path = os.environ.get("COMMITGUARD_GITHUB_WEBHOOK_SECRET_FILE", "").strip()
+    if path:
+        with open(path, "rb") as f:
+            secret = f.read().strip()
+    else:
+        secret = os.environ.get("COMMITGUARD_GITHUB_WEBHOOK_SECRET", "").strip().encode()
+    if secret and len(secret) < 20:
+        raise SystemExit("the GitHub webhook secret must be at least 20 characters")
+    return secret or None
+
+
 def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: list[str] | None = None,
-               passkeys: Any = None):
+               passkeys: Any = None, releases: Any = None, webhook_secret: bytes | None = None,
+               pipeline_keys: dict[str, str] | None = None):
     """ASGI app. tracker_factory(conn) returns the reviewer tracker holding the write credential.
-    ``passkeys`` is a commitguard.passkeys.PasskeyAuthority, or None for SSH signatures only."""
+    ``passkeys`` is a commitguard.passkeys.PasskeyAuthority, or None for SSH signatures only.
+    ``releases`` is a release_gate.ReleaseGate (default: from the environment, if configured);
+    ``webhook_secret`` turns on POST /github/webhook; ``pipeline_keys`` ({sha256: name}) turn on
+    the /releases endpoints a pipeline uses to file, wait for and claim a release."""
     if signers_file and not os.path.isfile(signers_file):
         raise SystemExit(f"COMMITGUARD_APPROVAL_SIGNERS points at {signers_file}, which isn't a file")
     if not signers_file and passkeys is None:
@@ -163,6 +190,28 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         touch_keys_from_env()  # a malformed COMMITGUARD_TOUCH_KEYS stops the server at start, not mid-decision
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
+
+    from .release_gate import gate_from_env
+    from .releases import auto_approve_envs, non_production
+    from .store import key_hashes_from_env, name_for_key
+    try:
+        non_production()
+        auto_approve_envs()  # a production environment listed for auto-approval stops the server here
+        if releases is None:
+            releases = gate_from_env()
+        if webhook_secret is None:
+            webhook_secret = _webhook_secret_from_env()
+        if pipeline_keys is None:
+            pipeline_keys = key_hashes_from_env("COMMITGUARD_PIPELINE_KEYS")
+    except (ValueError, OSError) as exc:
+        raise SystemExit(str(exc)) from None
+    if (webhook_secret or pipeline_keys) and releases is None:
+        raise SystemExit("release endpoints need GitHub access: COMMITGUARD_GITHUB_APP_ID and "
+                         "COMMITGUARD_GITHUB_APP_KEY_FILE (or COMMITGUARD_REVIEWER_GITHUB_TOKEN), and "
+                         "COMMITGUARD_GITHUB_REPOS")
+    if webhook_secret and not releases.can_review_deployments:
+        raise SystemExit("the GitHub webhook endpoint needs a GitHub App (COMMITGUARD_GITHUB_APP_ID and "
+                         "COMMITGUARD_GITHUB_APP_KEY_FILE) to answer deployment protection rules")
 
     checks = asyncio.Semaphore(SIGNATURE_CHECKS_AT_ONCE)
 
@@ -181,7 +230,100 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
     def client() -> ReviewerClient:
         conn = connect(db_path)
         return ReviewerClient(conn, tracker_factory(conn), "awaiting signature", signers=signers_file or None,
-                              require_proof=True)
+                              require_proof=True, releases=releases)
+
+    def policy_approve(proposal_id: str) -> dict:
+        """Auto-approval by COMMITGUARD_RELEASE_AUTO_APPROVE, for non-production releases only."""
+        if releases is None:
+            return {"skipped": "releases aren't configured"}
+        from .releases import release_of
+        conn = connect(db_path)
+        try:
+            row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+            if row is None or release_of(row)["environment"] not in auto_approve_envs():
+                return {"skipped": "a person must approve this release"}
+            policy = ReviewerClient(conn, tracker_factory(conn), "policy:auto-approve", releases=releases)
+            try:
+                return policy.approve_by_policy(proposal_id)
+            except (PermissionError, ValueError, RuntimeError, LookupError) as exc:
+                return {"refused": str(exc)[:300]}
+        finally:
+            conn.close()
+
+    def pipeline(headers: dict[str, str]) -> str:
+        name = name_for_key(pipeline_keys or {}, headers.get("authorization"))
+        if name is None:
+            raise PermissionError("a valid pipeline key is required (Authorization: Bearer <key>)")
+        return name
+
+    def file_or_reuse(by: str, data: dict) -> dict:
+        from .release_gate import find_reusable
+        from .releases import artifacts, commit_sha, environment, file_release, git_ref, repo_name
+        conn = connect(db_path)
+        try:
+            owner, name = repo_name(data.get("repo"), releases.repos)
+            ref = git_ref(data["ref"]) if data.get("ref") else None
+            rel = {"host": releases.site.host, "repo": f"{owner}/{name}",
+                   "environment": environment(data.get("environment")), "sha": commit_sha(data.get("sha")),
+                   "ref": ref, "artifacts": artifacts(data.get("artifacts"))}
+            found = find_reusable(conn, rel)
+            if found is not None:
+                return {"proposal_id": found["id"], "state": found["state"], "reused": True}
+            run = str(data.get("run_id") or "")
+            filed = file_release(conn, releases, requester_kind="pipeline", requester=by, repo=rel["repo"],
+                                 env=rel["environment"], sha=rel["sha"], ref=ref, artifact_list=list(data["artifacts"]),
+                                 checks=data.get("required_checks"), rationale=str(data.get("rationale") or
+                                 f"Pipeline {by} asks to deploy {rel['sha'][:12]} to {rel['environment']}."),
+                                 evidence=data.get("evidence") or [], ticket_id=data.get("ticket"),
+                                 pr=data.get("pull_request"), run_id=run if run.isdigit() and len(run) < 21 else "")
+        finally:
+            conn.close()
+        filed["policy"] = policy_approve(filed["proposal_id"])
+        return filed
+
+    def release_status(proposal_id: str) -> dict:
+        from .releases import summary
+        conn = connect(db_path)
+        try:
+            row = conn.execute("SELECT * FROM proposals WHERE id = ? AND kind = 'release'", (proposal_id,)).fetchone()
+            if row is None:
+                raise LookupError(f"release proposal {proposal_id} not found")
+            state = row["state"]
+            if state == "pending" and (row["expires_at"] or "") < now():
+                state = "expired"
+            if state == "approved" and (row["approved_until"] or "") < now():
+                state = "expired"
+            return {"proposal_id": proposal_id, "state": state, "approved_until": row["approved_until"],
+                    "release": summary(dict(row))}
+        finally:
+            conn.close()
+
+    def do_claim(by: str, proposal_id: str, data: dict) -> dict:
+        from .release_gate import claim
+        conn = connect(db_path)
+        try:
+            return claim(conn, releases, proposal_id, by=by, repo=data.get("repo"), env=data.get("environment"),
+                         sha=data.get("sha"), artifact_list=data.get("artifacts"))
+        finally:
+            conn.close()
+
+    def webhook(event: str, delivery: str, body: bytes) -> tuple[int, dict]:
+        from .release_gate import first_delivery, forget_delivery, handle_protection_rule
+        if event == "ping":
+            return 200, {"pong": True}
+        if event != "deployment_protection_rule":
+            return 202, {"ignored": event[:60]}
+        conn = connect(db_path)
+        try:
+            if not first_delivery(conn, delivery, body):
+                return 200, {"duplicate": True}
+            try:
+                return 200, handle_protection_rule(conn, releases, _json(body), approve_by_policy=policy_approve)
+            except RuntimeError:
+                forget_delivery(conn, body)  # nothing was filed: let GitHub's redelivery try again
+                raise
+        finally:
+            conn.close()
 
     def pre_check(proposal_id: str, decision: str, signature: str) -> None:
         conn = connect(db_path)
@@ -287,6 +429,24 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
             if headers.get("x-commitguard-signature") and await checked(signed_listing, headers):
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
+        if method == "POST" and path == "/github/webhook" and webhook_secret:
+            from .release_gate import WEBHOOK_MAX_BODY, verify_webhook
+            try:
+                body = await read_body(receive, WEBHOOK_MAX_BODY)
+            except ValueError:
+                return await respond(send, 413, {"error": "request too large"})
+            if not verify_webhook(webhook_secret, body, headers.get("x-hub-signature-256")):
+                return await respond(send, 401, {"error": "bad or missing X-Hub-Signature-256"})
+            try:
+                status, out = await asyncio.to_thread(webhook, headers.get("x-github-event", ""),
+                                                      headers.get("x-github-delivery", ""), body)
+            except (PermissionError, ValueError, LookupError) as exc:
+                return await respond(send, 422, {"error": str(exc)[:300]})
+            except RuntimeError as exc:
+                return await respond(send, 502, {"error": f"GitHub unavailable: {exc}"})
+            return await respond(send, status, out)
+        if path.startswith("/releases") and pipeline_keys and releases is not None:
+            return await release_route(method, path, headers, receive, send)
         if passkeys is not None and method == "GET" and path in ("/review", "/enroll", "/"):
             return await page(send)
         if passkeys is not None and method == "POST" and path.startswith("/passkey/"):
@@ -378,6 +538,36 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
             except RuntimeError as exc:
                 return await respond(send, 502, {"error": f"tracker unavailable: {exc}"})
         return await respond(send, 404, {"error": "not found"})
+
+    async def release_route(method: str, path: str, headers: dict[str, str], receive, send):
+        """The pipeline's side: file (or find) a release, poll it, and claim an approval. A
+        pipeline key can't approve or reject anything; only a person's decision does that."""
+        try:
+            by = pipeline(headers)
+            parts = path.split("/")
+            if method == "POST" and path == "/releases":
+                data = _json(await read_body(receive))
+                if not isinstance(data, dict):
+                    return await respond(send, 400, {"error": "send a JSON object"})
+                return await respond(send, 200, await asyncio.to_thread(file_or_reuse, by, data))
+            if len(parts) >= 3 and _PID.fullmatch(parts[2]):
+                if method == "GET" and len(parts) == 3:
+                    return await respond(send, 200, await asyncio.to_thread(release_status, parts[2]))
+                if method == "POST" and len(parts) == 4 and parts[3] == "claim":
+                    data = _json(await read_body(receive))
+                    if not isinstance(data, dict):
+                        return await respond(send, 400, {"error": "send a JSON object"})
+                    return await respond(send, 200, await asyncio.to_thread(do_claim, by, parts[2], data))
+            return await respond(send, 404, {"error": "not found"})
+        except PermissionError as exc:
+            status = 401 if "pipeline key" in str(exc) else 403
+            return await respond(send, status, {"error": str(exc)[:500]})
+        except LookupError as exc:
+            return await respond(send, 404, {"error": str(exc)[:500]})
+        except ValueError as exc:
+            return await respond(send, 409, {"error": str(exc)[:500]})
+        except RuntimeError as exc:
+            return await respond(send, 502, {"error": f"GitHub unavailable: {exc}"[:500]})
 
     async def passkey_route(path: str, headers: dict[str, str], receive, send):
         if not same_origin_json(headers):

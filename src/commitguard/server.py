@@ -1,7 +1,7 @@
 """CommitGuard MCP server.
 
 Tools exposed to the model:
-  search_issues, get_issue, add_comment, propose_update, list_my_proposals
+  search_issues, get_issue, add_comment, propose_update, list_my_proposals, propose_release
 
 There is deliberately no update_issue, assign, set_status or set_due_date tool,
 and the server only ever builds an AgentClient, which cannot write those fields.
@@ -10,10 +10,7 @@ and the server only ever builds an AgentClient, which cannot write those fields.
 from __future__ import annotations
 
 import contextvars
-import hashlib
-import hmac
 import os
-import re
 import threading
 import uuid
 from collections.abc import Iterator
@@ -27,7 +24,7 @@ from . import __version__
 from .jira import JiraAgentTracker, RoutedAgentTracker
 from .metrics import METRICS
 from .runlog import RunLog, default_log
-from .store import AgentClient, connect, now
+from .store import AgentClient, connect, key_hashes_from_env, name_for_key, now
 from .trackers import AgentTracker, GitHubAgentTracker, SqliteAgentTracker
 
 INSTRUCTIONS = (
@@ -72,35 +69,33 @@ def agent_tracker_from_env(conn) -> AgentTracker:
 def agent_keys_from_env() -> dict[str, str]:
     """COMMITGUARD_AGENT_KEYS: "agent-name=<sha256 hex of its key>,..." (make entries with
     `commitguard new-agent-key <name>`). Only hashes are configured; keys are never stored."""
-    keys: dict[str, str] = {}
-    for item in os.environ.get("COMMITGUARD_AGENT_KEYS", "").split(","):
-        if not item.strip():
-            continue
-        name, sep, digest = item.strip().partition("=")
-        digest = digest.strip().lower()
-        if not sep or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", name.strip()) or len(digest) != 64 \
-                or any(c not in "0123456789abcdef" for c in digest):
-            raise ValueError("COMMITGUARD_AGENT_KEYS entries look like name=<64 hex characters>")
-        keys[digest] = name.strip()
-    return keys
+    return key_hashes_from_env("COMMITGUARD_AGENT_KEYS")
 
 
 def agent_for_key(keys: dict[str, str], authorization: str | None) -> str | None:
     """The agent a bearer key belongs to, or None. Compares hashes in constant time."""
-    if not authorization or not authorization.startswith("Bearer "):
+    return name_for_key(keys, authorization)
+
+
+def release_reader_from_env(tracker: AgentTracker | None = None):
+    """The agent side's read-only GitHub access for propose_release, or None. GET only:
+    RELEASE_READ_ALLOW has no other method."""
+    from .releases import RELEASE_READ_ALLOW, ReleaseReader
+    from .trackers import GitHubHTTP, _repo_allowlist, parse_github_api_url
+    token = os.environ.get("COMMITGUARD_GITHUB_TOKEN", "").strip()
+    repos = os.environ.get("COMMITGUARD_GITHUB_REPOS", "")
+    if not token or not repos.strip():
         return None
-    digest = hashlib.sha256(authorization[7:].strip().encode()).hexdigest()
-    for known, name in keys.items():
-        if hmac.compare_digest(known, digest):
-            return name
-    return None
+    site = parse_github_api_url(os.environ.get("COMMITGUARD_GITHUB_API_URL"))
+    return ReleaseReader(site, _repo_allowlist(repos.split(",")), GitHubHTTP(token, RELEASE_READ_ALLOW, base=site.api))
 
 
 def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
                  run_id: str | None = None, tracker: AgentTracker | None = None,
-                 agent_keys: dict[str, str] | None = None) -> MCPServer:
+                 agent_keys: dict[str, str] | None = None, releases: Any = None) -> MCPServer:
     conn = connect(db_path)
     shared_tracker = tracker or agent_tracker_from_env(conn)
+    release_reader = releases if releases is not None else (None if tracker is not None else release_reader_from_env())
     keys = agent_keys_from_env() if agent_keys is None else agent_keys
     clients: dict[str, AgentClient] = {}
     log = runlog or default_log()
@@ -120,7 +115,7 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
                 raise PermissionError("a valid agent key is required (Authorization: Bearer <key>)")
             name = found
         if name not in clients:
-            clients[name] = AgentClient(conn, shared_tracker, name)
+            clients[name] = AgentClient(conn, shared_tracker, name, releases=release_reader)
         return clients[name]
     mcp = MCPServer(name="commitguard", instructions=INSTRUCTIONS, version=__version__)
 
@@ -235,6 +230,28 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
         """List proposals this agent has filed. state: optional "pending", "approved" or "rejected"."""
         with logged("list_my_proposals", {"state": state}, ctx) as client:
             return client.my_proposals(state)
+
+    @mcp.tool()
+    def propose_release(repo: str, environment: str, sha: str, artifacts: list[str], rationale: str,
+                        evidence: list[str], ref: str | None = None, required_checks: list[str] | None = None,
+                        ticket: str | None = None, pull_request: int | None = None,
+                        ctx: Context | None = None) -> dict:
+        """Propose a release for a human to approve. This does NOT deploy anything.
+
+        It reads (never writes) GitHub: that ref points at sha, and that every required check on sha
+        is green; then it files a proposal naming exactly this repo, environment, commit and artifact
+        digests. A person approves it; the deploy then has to match it exactly, or it is refused.
+        repo: "owner/name". environment: e.g. "production" (ASCII letters, digits, . _ -).
+        sha: the full 40-character commit SHA. ref: optional, e.g. "refs/heads/main".
+        artifacts: 1 to 20 digests, "sha256:<64 hex>" or "registry/name@sha256:<64 hex>".
+        required_checks: check names (or "app-slug/name") that must be green; the operator may add more.
+        ticket: optional issue id this release ships ("ENG-12" or "owner/repo#7"); pull_request: optional number.
+        rationale: why, neutrally (max 1000 characters). evidence: up to 10 references.
+        """
+        with logged("propose_release", {"repo": repo, "environment": environment, "sha": sha,
+                                        "artifacts": len(artifacts or []), "ticket": ticket}, ctx) as client:
+            return client.propose_release(repo, environment, sha, ref, artifacts, rationale, evidence,
+                                          required_checks, ticket, pull_request, session_run_id)
 
     return mcp
 
