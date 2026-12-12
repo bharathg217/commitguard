@@ -1,6 +1,6 @@
 [project]
 name = "commitguard-mcp"
-version = "0.3.1"
+version = "0.3.2"
 description = "An issue-tracker MCP server where agents can read, comment and propose, but can never write a commitment (owner, due date, status)."
 readme = "README.md"
 requires-python = ">=3.11"
