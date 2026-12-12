@@ -144,7 +144,7 @@ jobs:
           srv=(-e "COMMITGUARD_DB=$DB" -e COMMITGUARD_SEED_DEMO=1 -e COMMITGUARD_RUNLOG=- commitguard-server)
           # 1. Tool schemas must be portable across clients (--strict fails on any error-severity finding).
           npx -y "$INSPECTOR" --cli "${srv[@]}" --method tools/list --strict --format json > tools.json
-          python -c "import json; t = sorted(x['name'] for x in json.load(open('tools.json'))['result']['tools']); print(t); assert t == ['add_comment', 'get_issue', 'list_my_proposals', 'propose_update', 'search_issues'], t"
+          python -c "import json; t = sorted(x['name'] for x in json.load(open('tools.json'))['result']['tools']); print(t); assert t == ['add_comment', 'get_issue', 'list_my_proposals', 'propose_release', 'propose_update', 'search_issues'], t"
           # 2. A read works.
           npx -y "$INSPECTOR" --cli "${srv[@]}" --method tools/call --tool-name get_issue --tool-arg issue_id=ENG-101 > /dev/null
           # 3. A write tool doesn't exist: the call must fail (exit 5 = tool error or not found).
