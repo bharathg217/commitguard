@@ -11,7 +11,7 @@ Pick one. Python 3.11 or newer.
 | pipx (recommended) | `pipx install commitguard-mcp` | `commitguard-server` |
 | uv | nothing to install | `uvx --from commitguard-mcp commitguard-server` |
 | pip in a virtual environment | `pip install commitguard-mcp` | the full path to `commitguard-server` in that environment |
-| Docker | `docker pull ghcr.io/bharathg217/commitguard:0.3.3` | see [Docker](#docker) below |
+| Docker | `docker pull ghcr.io/bharathg217/commitguard:0.4.0` | see [Docker](#docker) below |
 
 Try it with the demo tracker first: `commitguard --db ~/commitguard.db seed`.
 
@@ -194,7 +194,7 @@ stdio, for an editor (data kept in a named volume):
       "command": "docker",
       "args": ["run", "-i", "--rm", "-e", "COMMITGUARD_TRANSPORT=stdio", "-e", "COMMITGUARD_AGENT_ID=docker",
                "-e", "COMMITGUARD_SEED_DEMO=1",
-               "-v", "commitguard-data:/data", "ghcr.io/bharathg217/commitguard:0.3.3"]
+               "-v", "commitguard-data:/data", "ghcr.io/bharathg217/commitguard:0.4.0"]
     }
   }
 }

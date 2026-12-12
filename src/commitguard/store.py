@@ -126,8 +126,11 @@ _OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 # A command at the start of a line, also behind markdown quote or list markers ("> /ok", "- /ok").
 _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
-_URL = re.compile(r"https?://\S+", re.IGNORECASE)
-_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
+# A real-looking address: local part starts with a letter or digit and isn't glued to more
+# text, and the domain ends in letters. Anything else around an @ is defused.
+_EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
+                    r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
+                    r"\.[A-Za-z]{2,}(?![A-Za-z0-9\-]|\.[A-Za-z0-9])")
 # Bot triggers that many repos match anywhere in a comment (e.g. contains('/approve')).
 DEFAULT_TRIGGERS = ("/approve", "/lgtm", "/merge", "/deploy", ".deploy", "/close", "/reopen", "/assign",
                     "/unassign", "/retest", "/hold", "/cherry-pick", "/label", "/milestone", "/commitguard")
@@ -180,8 +183,8 @@ def prepare_comment(body: str) -> str:
         raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
                          "rephrase it")
     # Many bots match a trigger anywhere in a comment (contains('/approve')), so any occurrence
-    # outside a URL is refused, however it is glued to the text around it.
-    lowered = _URL.sub(" ", folded).casefold()
+    # is refused, however it is glued to the text around it, inside a link or not.
+    lowered = folded.casefold()
     extra = [t.strip().casefold() for t in os.environ.get("COMMITGUARD_COMMENT_TRIGGERS", "").split(",") if t.strip()]
     for trigger in (*DEFAULT_TRIGGERS, *extra):
         if trigger in lowered:
@@ -378,7 +381,8 @@ class AgentClient:
                 "note": rationale + " A person must approve it before it is posted. Nothing was posted."}
 
     def my_proposals(self, state: str | None = None) -> list[dict]:
-        sql = "SELECT id, issue_id, changes, state, created_at, expires_at FROM proposals WHERE agent_id = ?"
+        sql = ("SELECT id, issue_id, changes, state, created_at, expires_at, leak_sources FROM proposals"
+               " WHERE agent_id = ?")
         args: list[Any] = [self.agent_id]
         if state:
             sql += " AND state = ?"
@@ -390,4 +394,7 @@ class AgentClient:
                 # A held comment may carry private text: never hand it back to the agent, which
                 # could repost it once its leak-guard memory has expired.
                 r["changes"] = {"comment": f"(held comment, {len(r['changes']['comment'])} characters, not shown)"}
+            elif r.get("leak_sources") and "title" in r["changes"]:
+                r["changes"] = {**r["changes"], "title": "(title written after a private read, not shown)"}
+            r.pop("leak_sources", None)
         return rows

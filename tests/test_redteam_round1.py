@@ -44,7 +44,7 @@ def test_known_bot_triggers_are_refused_anywhere(body):
 
 
 @pytest.mark.parametrize("body", ["see the /docs folder", "the deploy.sh script",
-                                  "details: https://ci.example.com/approve/123", "see src/opener.go"])
+                                  "details: https://ci.example.com/runs/123", "see src/opener.go"])
 def test_ordinary_paths_are_not_mistaken_for_triggers(body):
     assert prepare_comment(body)
 

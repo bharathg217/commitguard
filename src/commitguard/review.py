@@ -148,6 +148,8 @@ def field_matches(field: str, wanted: Any, current: Any) -> bool:
     and closing as done or closed are the same state on trackers that can't tell them apart."""
     if (wanted or None) == (current or None):
         return True
+    if field == "owner" and isinstance(wanted, str) and isinstance(current, str):
+        return wanted.casefold() == current.casefold()  # GitHub logins ignore case
     return field == "status" and wanted in ("done", "closed") and current in ("done", "closed")
 
 
@@ -240,6 +242,9 @@ class ReviewerClient:
         self.verified = bool(verified)
         fn = getattr(tracker, "principal", None)
         found = fn() if fn else None
+        if fn is not None and not found and not isinstance(tracker, SqliteReviewerTracker):
+            raise PermissionError("couldn't confirm which tracker account the reviewer token belongs to; "
+                                  "nothing can be approved until that works (check the token)")
         self.principals = {p for p in (found or "").split(",") if p}
         self.signers = signers
 
@@ -275,11 +280,14 @@ class ReviewerClient:
                 audit(self._conn, "system", "expire", {"count": cur.rowcount})
         return cur.rowcount
 
-    def _claim(self, proposal_id: str, to_state: str) -> sqlite3.Row:
+    def _claim(self, proposal_id: str, to_state: str, signed_row: Any = None) -> sqlite3.Row:
+        sql, args = "UPDATE proposals SET state = ?, reviewer = ? WHERE id = ? AND state = 'pending'", \
+            [to_state, self.reviewer, proposal_id]
+        if signed_row is not None:  # only the exact proposal that was signed can be claimed
+            sql += " AND decision_nonce IS ? AND changes = ? AND before = ?"
+            args += [signed_row["decision_nonce"], signed_row["changes"], signed_row["before"]]
         with self._conn:
-            cur = self._conn.execute(
-                "UPDATE proposals SET state = ?, reviewer = ? WHERE id = ? AND state = 'pending'",
-                (to_state, self.reviewer, proposal_id))
+            cur = self._conn.execute(sql, args)
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
         if row is None:
             raise LookupError(f"proposal {proposal_id} not found")
@@ -303,7 +311,7 @@ class ReviewerClient:
             if pre is None:
                 raise LookupError(f"proposal {proposal_id} not found")
             self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature)
-        row = self._claim(proposal_id, "applying")
+        row = self._claim(proposal_id, "applying", signed_row=pre if self.signers else None)
         if self.signers and proposal_digest(row) != proposal_digest(pre):
             self._release(proposal_id, "proposal changed after signing")
             raise PermissionError("the proposal changed after it was signed")
@@ -396,7 +404,7 @@ class ReviewerClient:
             if pre is None:
                 raise LookupError(f"proposal {proposal_id} not found")
             self._check_signature(pre, "reject", signature)
-        row = self._claim(proposal_id, "rejected")
+        row = self._claim(proposal_id, "rejected", signed_row=pre if self.signers else None)
         with self._conn:
             self._conn.execute("UPDATE proposals SET decided_at = ? WHERE id = ?", (now(), proposal_id))
             audit(self._conn, self.reviewer, "reject",
@@ -426,8 +434,8 @@ class ReviewerClient:
                 self._finalize(proposal_id, row, changes)
                 audit(self._conn, self.reviewer, "reconciled", {"proposal": proposal_id, "result": "applied"})
             else:
-                self._conn.execute("UPDATE proposals SET state = 'pending', reviewer = NULL WHERE id = ?",
-                                   (proposal_id,))
+                self._conn.execute("UPDATE proposals SET state = 'pending', reviewer = NULL, decision_nonce = ? "
+                                   "WHERE id = ?", (uuid.uuid4().hex, proposal_id))
                 audit(self._conn, self.reviewer, "reconciled", {"proposal": proposal_id, "result": "not applied"})
         return {"proposal_id": proposal_id, "state": "approved" if applied else "pending"}
 
@@ -518,6 +526,8 @@ class RoutedReviewerTracker:
 
     def principal(self) -> str | None:
         found = [t.principal() for t in (self._github, self._jira) if t is not None]
+        if any(p is None for p in found):  # all identities known, or none: never a partial set
+            return None
         return ",".join(sorted(p for p in found if p)) or None
 
     def get(self, issue_id: str) -> dict | None:

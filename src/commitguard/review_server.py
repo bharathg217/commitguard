@@ -21,13 +21,14 @@ Endpoints:
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
 import time
 from typing import Any
 
-from .review import ReviewerClient, verify_signed
+from .review import ReviewerClient, proposal_digest, verify_decision, verify_signed
 from .store import connect
 
 LIST_WINDOW_SECONDS = 300
@@ -64,6 +65,16 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
     def client() -> ReviewerClient:
         conn = connect(db_path)
         return ReviewerClient(conn, tracker_factory(conn), "awaiting signature", signers=signers_file)
+
+    def pre_check(proposal_id: str, decision: str, signature: str) -> None:
+        conn = connect(db_path)
+        try:
+            row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise LookupError(f"proposal {proposal_id} not found")
+        verify_decision(signers_file, decision, proposal_id, proposal_digest(row), signature)
 
     def lister() -> ReviewerClient:
         # Listing only reads the queue: no tracker, so anonymous requests spend no API quota.
@@ -123,14 +134,21 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                     return await respond(send, 400, {"error": "send a JSON object"})
                 pid, decision = str(data.get("proposal_id", "")), data.get("decision")
                 signature = str(data.get("signature", ""))
-                reviewer = client()
-                if decision == "approve":
-                    # Only a JSON true counts, and the signature itself must say "approve+leak".
-                    result = reviewer.approve(pid, allow_leak=data.get("allow_leak") is True, signature=signature)
-                elif decision == "reject":
-                    result = reviewer.reject(pid, str(data.get("reason", ""))[:500], signature=signature)
-                else:
+                allow_leak = data.get("allow_leak") is True  # only a JSON true, and it must be signed too
+                if decision not in ("approve", "reject"):
                     return await respond(send, 400, {"error": "decision must be approve or reject"})
+                # Check the signature against the stored proposal first, with no tracker: anonymous
+                # or forged requests never spend the reviewer token's API quota.
+                pre_check(pid, "approve+leak" if decision == "approve" and allow_leak else decision, signature)
+
+                def decide() -> dict:
+                    reviewer = client()
+                    if decision == "approve":
+                        return reviewer.approve(pid, allow_leak=allow_leak, signature=signature)
+                    return reviewer.reject(pid, str(data.get("reason", ""))[:500], signature=signature)
+
+                # Tracker calls can wait on rate limits: keep them off the event loop.
+                result = await asyncio.to_thread(decide)
                 return await respond(send, 200, result)
             except PermissionError as exc:
                 return await respond(send, 403, {"error": str(exc)})
@@ -138,6 +156,8 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                 return await respond(send, 404, {"error": str(exc)})
             except ValueError as exc:
                 return await respond(send, 409, {"error": str(exc)})
+            except RuntimeError as exc:
+                return await respond(send, 502, {"error": f"tracker unavailable: {exc}"})
         return await respond(send, 404, {"error": "not found"})
 
     return app
