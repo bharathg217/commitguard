@@ -7,6 +7,7 @@
   commitguard reconcile <proposal_id>
   commitguard new-agent-key <agent-name>
   commitguard review-server            (the reviewer process of a broker deployment)
+  commitguard passkey-enroll --name NAME (one-time code to enroll a passkey at /enroll)
 
 Local mode works on the database directly with this machine's reviewer token. With
 --remote, decisions go to a review-server that holds the token; this machine needs only
@@ -86,6 +87,10 @@ def main() -> None:
     rv.add_argument("--sign-with", metavar="KEY", help="sign the request to see full text (held comments, titles)")
     rs = sub.add_parser("review-server", help="run the reviewer process that applies signed decisions")
     rs.add_argument("--port", type=int, default=int(os.environ.get("REVIEW_PORT", "8090")))
+    pe = sub.add_parser("passkey-enroll", help="show a one-time code (in this terminal only) to enroll a passkey")
+    pe.add_argument("--name", required=True, help="the reviewer this passkey belongs to")
+    pe.add_argument("--passkeys", default=os.environ.get("COMMITGUARD_PASSKEYS", ""),
+                    help="the allowed-passkeys file (default: $COMMITGUARD_PASSKEYS)")
     for name in ("approve", "reject", "reconcile"):
         s = sub.add_parser(name)
         s.add_argument("proposal_id")
@@ -114,11 +119,19 @@ def main() -> None:
               "Add this to the server's COMMITGUARD_AGENT_KEYS (comma-separated; only the hash is stored):\n\n"
               f"  {args.agent_name}={hashlib.sha256(key.encode()).hexdigest()}")
         return
+    if args.cmd == "passkey-enroll":
+        passkey_enroll(args.name, args.passkeys, os.environ.get("REVIEW_ORIGIN", ""))
+        return
     if args.cmd == "review-server":
         import uvicorn
 
         from .review_server import review_app
-        app = review_app(args.db, reviewer_tracker, os.environ.get("COMMITGUARD_APPROVAL_SIGNERS", ""))
+        passkeys = None
+        if os.environ.get("COMMITGUARD_PASSKEYS"):
+            from .passkeys import PasskeyAuthority
+            passkeys = PasskeyAuthority.from_env()
+        app = review_app(args.db, reviewer_tracker, os.environ.get("COMMITGUARD_APPROVAL_SIGNERS", ""),
+                         passkeys=passkeys)
         uvicorn.run(app, host=os.environ.get("REVIEW_HOST", "127.0.0.1"), port=args.port, access_log=False,
                     proxy_headers=False)
         return
@@ -135,6 +148,41 @@ def main() -> None:
     if result is None:
         return
     print(json.dumps(result, indent=2) if result != [] else "No pending proposals.")
+
+
+def open_terminal(mode: str):
+    """The controlling terminal itself, not stdout: output written here doesn't reach a pipe
+    or a log that captured this command's output. Raises OSError without a terminal."""
+    return open("CONOUT$" if mode == "w" else "CONIN$", mode, encoding="utf-8") if os.name == "nt" \
+        else open("/dev/tty", mode, encoding="utf-8")  # noqa: SIM115
+
+
+def passkey_enroll(name: str, passkeys_file: str, origin: str) -> None:
+    from .passkeys import NAME, create_enrollment
+    if not passkeys_file:
+        raise SystemExit("set COMMITGUARD_PASSKEYS (or --passkeys) to the review-server's allowed-passkeys file")
+    if not NAME.fullmatch(name):
+        raise SystemExit("reviewer names use letters, digits, '.', '_', '@' and '-' (up to 64)")
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        raise SystemExit("run passkey-enroll yourself, in an interactive terminal: the code is shown only there")
+    try:
+        out, keyboard = open_terminal("w"), open_terminal("r")
+    except OSError:
+        raise SystemExit("run passkey-enroll yourself, in an interactive terminal: the code is shown only there") \
+            from None
+    with out, keyboard:
+        out.write(f"Enroll a new passkey for reviewer '{name}'. If you didn't run this command yourself, "
+                  "press Enter now.\nType the reviewer name again to continue: ")
+        out.flush()
+        if keyboard.readline().strip() != name:
+            raise SystemExit("cancelled: nothing was created")
+        code = create_enrollment(passkeys_file, name)
+        where = f"{origin.rstrip('/')}/enroll#code={code}" if origin else "the review-server's /enroll page"
+        out.write(f"\nOne-time code (10 minutes, works once; don't paste it anywhere else):\n\n    {code}\n\n"
+                  f"Open {where}\nand confirm with Face ID, a fingerprint, Windows Hello, your screen lock "
+                  "or a security key.\n")
+        out.flush()
+    print("Enrollment code shown on your terminal (not in this output).")
 
 
 def decision_name(args) -> str:

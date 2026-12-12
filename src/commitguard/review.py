@@ -18,6 +18,7 @@ import subprocess  # noqa: S404 - runs ssh-keygen with fixed argument lists, nev
 import tempfile
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from . import sshsig
@@ -186,6 +187,28 @@ def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: 
     return signer
 
 
+@dataclass(frozen=True)
+class VerifiedDecision:
+    """A decision already proven by something other than an SSH signature (a passkey).
+
+    It names exactly what was proven: one decision on one proposal at one digest. The
+    ReviewerClient re-checks all three against the stored proposal before claiming it, so a
+    VerifiedDecision for proposal A, or for an older state of it, can't decide anything else.
+    ``human_verified`` is True only when the authenticator reported user verification
+    (Face ID, fingerprint, PIN) for this decision.
+    """
+
+    reviewer: str
+    method: str
+    decision: str
+    proposal_id: str
+    digest: str
+    human_verified: bool
+
+    def label(self) -> str:
+        return f"{self.reviewer} ({self.method})"
+
+
 def _principals(signers_file: str, signature: str) -> list[str]:
     with tempfile.TemporaryDirectory() as d:
         sig = os.path.join(d, "message.sig")
@@ -280,13 +303,14 @@ class ReviewerClient:
        stays in 'applying' (it can't be approved again) and `commitguard reconcile` resolves it.
     """
 
-    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None):
+    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None,
+                 require_proof: bool = False):
         signers = signers or os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
         name = (reviewer or "").strip()
         verified = tracker.identity() if hasattr(tracker, "identity") else None
         if verified:
             name = verified
-        if not name and signers:
+        if not name and (signers or require_proof):
             name = "awaiting signature"  # each decision's signature names the human
         if not name or name.casefold().startswith("agent:"):
             raise PermissionError("a named human reviewer is required")
@@ -301,6 +325,9 @@ class ReviewerClient:
                                   "nothing can be approved until that works (check the token)")
         self.principals = {p for p in (found or "").split(",") if p}
         self.signers = signers
+        # Every decision needs proof: an SSH signature (with signers) or a VerifiedDecision.
+        self.require_proof = bool(signers) or require_proof
+        self.human_verified = False
 
     def digest(self, proposal_id: str) -> str:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -308,9 +335,19 @@ class ReviewerClient:
             raise LookupError(f"proposal {proposal_id} not found")
         return proposal_digest(row)
 
-    def _check_signature(self, row: Any, decision: str, signature: str | None) -> None:
-        if not self.signers:
+    def _check_signature(self, row: Any, decision: str, signature: str | None,
+                         proof: VerifiedDecision | None = None) -> None:
+        if proof is not None:
+            # Bound to this exact decision on this exact proposal state, or it proves nothing.
+            if not isinstance(proof, VerifiedDecision) or proof.decision != decision \
+                    or proof.proposal_id != row["id"] or proof.digest != proposal_digest(row):
+                raise PermissionError("the passkey confirmation does not match this decision on this proposal")
+            self.reviewer, self.verified, self.human_verified = proof.label(), True, bool(proof.human_verified)
             return
+        if not self.require_proof:
+            return
+        if not self.signers:
+            raise PermissionError("a passkey-confirmed decision is required (use the review page)")
         signer = verify_decision(self.signers, decision, row["id"], proposal_digest(row), signature or "")
         self.reviewer, self.verified = f"{signer} (signed)", True
 
@@ -360,15 +397,17 @@ class ReviewerClient:
                 "WHERE id = ? AND state = 'applying'", (uuid.uuid4().hex, proposal_id))
             audit(self._conn, self.reviewer, "approve_aborted", {"proposal": proposal_id, "reason": reason})
 
-    def approve(self, proposal_id: str, allow_leak: bool = False, signature: str | None = None) -> dict:
+    def approve(self, proposal_id: str, allow_leak: bool = False, signature: str | None = None,
+                proof: VerifiedDecision | None = None) -> dict:
         self.expire_stale()
-        if self.signers:  # verify before claiming, against the proposal exactly as stored
+        proven = self.require_proof or proof is not None
+        if proven:  # verify before claiming, against the proposal exactly as stored
             pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
             if pre is None:
                 raise LookupError(f"proposal {proposal_id} not found")
-            self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature)
-        row = self._claim(proposal_id, "applying", signed_row=pre if self.signers else None)
-        if self.signers and proposal_digest(row) != proposal_digest(pre):
+            self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature, proof)
+        row = self._claim(proposal_id, "applying", signed_row=pre if proven else None)
+        if proven and proposal_digest(row) != proposal_digest(pre):
             self._release(proposal_id, "proposal changed after signing")
             raise PermissionError("the proposal changed after it was signed")
         agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
@@ -428,7 +467,7 @@ class ReviewerClient:
                 self._release(proposal_id, f"apply failed: {type(exc).__name__}")
             raise
         return {"proposal_id": proposal_id, "state": "approved", "applied": changes,
-                "reviewer": self.reviewer, "reviewer_verified": self.verified}
+                "reviewer": self.reviewer, "reviewer_verified": self.verified, "human_verified": self.human_verified}
 
     def _verify_landed(self, issue_id: str, changes: dict) -> None:
         """Re-read after writing: GitHub silently drops assignee and label changes from an
@@ -452,20 +491,23 @@ class ReviewerClient:
             raise RuntimeError("proposal state changed during approval")
         audit(self._conn, self.reviewer, "approve",
               {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes,
-               "verified_reviewer": self.verified})
+               "verified_reviewer": self.verified, "human_verified": self.human_verified})
 
-    def reject(self, proposal_id: str, reason: str = "", signature: str | None = None) -> dict:
-        if self.signers:
+    def reject(self, proposal_id: str, reason: str = "", signature: str | None = None,
+               proof: VerifiedDecision | None = None) -> dict:
+        proven = self.require_proof or proof is not None
+        if proven:
             pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
             if pre is None:
                 raise LookupError(f"proposal {proposal_id} not found")
-            self._check_signature(pre, "reject", signature)
-        row = self._claim(proposal_id, "rejected", signed_row=pre if self.signers else None)
+            self._check_signature(pre, "reject", signature, proof)
+        row = self._claim(proposal_id, "rejected", signed_row=pre if proven else None)
         with self._conn:
             self._conn.execute("UPDATE proposals SET decided_at = ? WHERE id = ?", (now(), proposal_id))
             audit(self._conn, self.reviewer, "reject",
                   {"proposal": proposal_id, "issue": row["issue_id"], "reason": reason[:500]})
-        return {"proposal_id": proposal_id, "state": "rejected"}
+        return {"proposal_id": proposal_id, "state": "rejected", "reviewer": self.reviewer,
+                "human_verified": self.human_verified}
 
     def reconcile(self, proposal_id: str) -> dict:
         """For a proposal stuck in 'applying' after a crash: compare the tracker with the change."""
