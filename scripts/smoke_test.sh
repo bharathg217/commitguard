@@ -11,7 +11,7 @@ trap cleanup EXIT
 docker run -d --name "$NAME" -p "127.0.0.1:${PORT}:8080" \
   --read-only --tmpfs /tmp --mount type=tmpfs,destination=/data,tmpfs-mode=1777 \
   --cap-drop ALL --security-opt no-new-privileges \
-  -e COMMITGUARD_SEED_DEMO=1 "$IMAGE" >/dev/null
+  -e COMMITGUARD_SEED_DEMO=1 -e COMMITGUARD_ALLOW_UNAUTHENTICATED=1 "$IMAGE" >/dev/null
 
 for i in $(seq 1 30); do
   curl -fsS "http://127.0.0.1:${PORT}/healthz" >/dev/null 2>&1 && break

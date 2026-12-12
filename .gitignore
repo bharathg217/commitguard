@@ -20,3 +20,4 @@ benchmark.json
 loadtest-report.*
 smoke-container.log
 trivy.sarif
+.claude/

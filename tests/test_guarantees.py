@@ -62,7 +62,8 @@ def test_unknown_write_tool_is_refused(server):
 # --- the agent client cannot write commitments --------------------------------
 def test_agent_client_has_no_write_methods_for_commitments():
     public = {m for m in dir(AgentClient) if not m.startswith("_")}
-    assert public == {"search", "get", "comment", "propose", "my_proposals"}
+    # remember / read_from / principal are leak-guard memory and identity, not writes to issues
+    assert public == {"search", "get", "comment", "propose", "my_proposals", "remember", "read_from", "principal"}
     for tracker_cls in (SqliteAgentTracker, GitHubAgentTracker):
         methods = {m for m in dir(tracker_cls) if not m.startswith("_")}
         assert "apply" not in methods, tracker_cls
@@ -97,7 +98,7 @@ def test_server_never_imports_review_module():
         elif isinstance(node, ast.Import):
             imported |= {a.name for a in node.names}
     assert not any("review" in m for m in imported), imported
-    for mod in ("store.py", "trackers.py", "runlog.py"):
+    for mod in ("store.py", "trackers.py", "runlog.py", "jira.py"):
         assert "from .review" not in (SRC / mod).read_text(encoding="utf-8")
 
 
@@ -154,8 +155,9 @@ def test_propose_rejects_unknown_fields_and_missing_evidence(server):
 
 
 def test_pending_proposals_are_capped_per_issue(server):
+    from commitguard.store import MAX_PENDING_PER_AGENT_ISSUE
     args = {"issue_id": "ENG-103", "changes": {"owner": "mei"}, "rationale": "r", "evidence": ["e"]}
-    for _ in range(3):
+    for _ in range(MAX_PENDING_PER_AGENT_ISSUE):
         call(server, "propose_update", args)
     with pytest.raises(Exception):
         call(server, "propose_update", args)
@@ -215,3 +217,9 @@ def test_every_call_is_logged_with_run_id(server, tmp_path):
     assert [l["tool"] for l in lines] == ["search_issues", "get_issue"]
     assert all(l["run_id"] == "run_test" for l in lines)
     assert lines[1]["outcome"] == "error"
+
+
+def test_jira_agent_allowlist_only_reads_and_posts_comments():
+    from commitguard.jira import JIRA_AGENT_ALLOW
+    assert {m for m, _ in JIRA_AGENT_ALLOW} == {"GET", "POST"}
+    assert all(p.pattern.endswith("/comment") for m, p in JIRA_AGENT_ALLOW if m == "POST")

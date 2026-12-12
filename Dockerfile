@@ -26,7 +26,8 @@ FROM ${PYTHON_IMAGE}
 LABEL org.opencontainers.image.title="commitguard" \
       org.opencontainers.image.description="Issue-tracker MCP server where agents propose and humans approve" \
       org.opencontainers.image.source="https://github.com/bharathg217/commitguard" \
-      org.opencontainers.image.licenses="MIT"
+      org.opencontainers.image.licenses="MIT" \
+      io.modelcontextprotocol.server.name="io.github.bharathg217/commitguard"
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
@@ -39,6 +40,7 @@ ARG SECURITY_REFRESH=unset
 RUN echo "Debian security updates, refresh ${SECURITY_REFRESH}" \
     && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends openssh-client \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
 # Install the locked dependencies and the wheel, then remove pip itself: it isn't needed at runtime,
@@ -56,6 +58,7 @@ ENV COMMITGUARD_TRANSPORT=streamable-http \
     COMMITGUARD_SEED_DEMO=0 \
     COMMITGUARD_DB=/data/commitguard.db \
     COMMITGUARD_RUNLOG=- \
+    HOST=0.0.0.0 \
     PORT=8080
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \

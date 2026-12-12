@@ -81,6 +81,11 @@ resource "google_cloud_run_v2_service" "commitguard" {
         name  = "COMMITGUARD_ALLOWED_HOSTS"
         value = local.service_host
       }
+      env {
+        # The demo service is private: Cloud Run IAM authenticates every request.
+        name  = "COMMITGUARD_ALLOW_UNAUTHENTICATED"
+        value = "1"
+      }
       startup_probe {
         http_get {
           path = "/healthz"

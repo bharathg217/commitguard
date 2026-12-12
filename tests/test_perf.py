@@ -49,7 +49,7 @@ def test_validate_changes_speed(benchmark):
 
 def test_prepare_comment_speed(benchmark):
     body = "Merged in #412. cc @priya @ravi\n" * 40
-    assert "`@priya`" in benchmark(prepare_comment, body)
+    assert "@\u200bpriya" in benchmark(prepare_comment, body)
     within_budget(benchmark, "prepare_comment")
 
 

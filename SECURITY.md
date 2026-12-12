@@ -4,7 +4,7 @@
 
 An agent connected to CommitGuard cannot set an issue's owner, due date, status or title, regardless of its input. Proposals only take effect when a reviewer approves them with the review CLI, and only if the issue hasn't changed since the proposal was filed.
 
-With the GitHub backend, the agent can only read and comment on the repositories in `COMMITGUARD_GITHUB_REPOS`. Requests to any other path are refused before they are sent, redirects are never followed, and search results from other repositories are dropped.
+With the GitHub backend, the agent can only read and comment on the repositories in `COMMITGUARD_GITHUB_REPOS`. Requests to any other path are refused before they are sent, redirects are never followed, and search results from other repositories are dropped. The same holds on GitHub Enterprise Server and GHE.com (`COMMITGUARD_GITHUB_API_URL`), and for the Jira projects in `COMMITGUARD_JIRA_PROJECTS` on Jira Cloud and Jira Data Center.
 
 ## What it doesn't guarantee
 
