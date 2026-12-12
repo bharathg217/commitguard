@@ -154,8 +154,9 @@ def test_propose_rejects_unknown_fields_and_missing_evidence(server):
 
 
 def test_pending_proposals_are_capped_per_issue(server):
+    from commitguard.store import MAX_PENDING_PER_AGENT_ISSUE
     args = {"issue_id": "ENG-103", "changes": {"owner": "mei"}, "rationale": "r", "evidence": ["e"]}
-    for _ in range(3):
+    for _ in range(MAX_PENDING_PER_AGENT_ISSUE):
         call(server, "propose_update", args)
     with pytest.raises(Exception):
         call(server, "propose_update", args)

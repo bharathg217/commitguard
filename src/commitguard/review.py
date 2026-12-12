@@ -161,7 +161,12 @@ class ReviewerClient:
             raise PermissionError("the proposing agent cannot approve its own proposal")
         changes = json.loads(row["changes"])
         before = json.loads(row["before"] or "{}")
-        current = self._tracker.get(row["issue_id"])
+        try:
+            current = self._tracker.get(row["issue_id"])
+        except Exception as exc:
+            # Never leave a claim behind: a stuck 'applying' row blocks the issue's queue.
+            self._release(proposal_id, f"could not read issue: {type(exc).__name__}")
+            raise
         if current is None:
             self._release(proposal_id, "issue not found")
             raise LookupError(f"issue {row['issue_id']} not found")

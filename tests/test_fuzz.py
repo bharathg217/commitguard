@@ -17,7 +17,7 @@ from commitguard import COMMITMENT_FIELDS
 from commitguard.demo import seed
 from commitguard.runlog import RunLog
 from commitguard.server import build_server
-from commitguard.store import _MENTION, _SLASH_COMMAND, PROPOSABLE_FIELDS, connect, prepare_comment, validate_changes
+from commitguard.store import _SLASH_COMMAND, PROPOSABLE_FIELDS, connect, prepare_comment, validate_changes
 from commitguard.trackers import AGENT_ALLOW, STATUSES, GitHubHTTP, parse_issue_id, sanitize_search_text
 
 settings.register_profile("ci", max_examples=1500, deadline=None,
@@ -60,9 +60,10 @@ def test_comments_never_carry_slash_commands_or_live_mentions(body):
         out = prepare_comment(body)
     except ValueError:
         return
-    assert out and len(out) <= 4000 + 2 * out.count("@")
+    assert out and len(out) <= 4000 + out.count("@")
     assert not _SLASH_COMMAND.search(out)
-    assert not _MENTION.search(out)  # every mention is wrapped in backticks
+    # every @ is followed by a zero-width space, so no mention can form
+    assert not re.search(r"(?<!\w)@(?!\u200b)", out)
 
 
 @given(spicy)

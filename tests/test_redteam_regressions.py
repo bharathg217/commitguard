@@ -178,8 +178,9 @@ def test_issue_changed_since_proposal_blocks_approval(tmp_path):
 # --- finding 6: issue id aliases --------------------------------------------
 @pytest.mark.parametrize("alias", ["acme/app#07", " acme/app#7 ", "ACME/App#7", "acme/app#007"])
 def test_aliases_share_one_pending_cap(tmp_path, alias):
+    from commitguard.store import MAX_PENDING_PER_AGENT_ISSUE
     a = gh_agent(tmp_path)
-    for _ in range(3):
+    for _ in range(MAX_PENDING_PER_AGENT_ISSUE):
         a.propose(alias, {"owner": "mei"}, "r", ["e"], "r1")
     with pytest.raises(ValueError):
         a.propose("acme/app#7", {"owner": "mei"}, "r", ["e"], "r1")
@@ -226,5 +227,5 @@ def test_rationale_and_evidence_are_bounded(tmp_path):
 def test_slash_commands_refused_and_mentions_defused():
     with pytest.raises(ValueError):
         prepare_comment("Looks done.\n/close")
-    assert prepare_comment("cc @priya and @acme/core") == "cc `@priya` and `@acme/core`"
+    assert prepare_comment("cc @priya and @acme/core") == "cc @\u200bpriya and @\u200bacme/core"
     assert prepare_comment("email me at a@b.com") == "email me at a@b.com"

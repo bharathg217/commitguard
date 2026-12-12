@@ -83,7 +83,7 @@ def test_comment_is_literal_adf_text(tmp_path):
     jira_agent(tmp_path).comment("ENG-7", "see [link|https://evil.example] cc @admin", "r")
     [(_, _, body)] = [s for s in FakeJira.sent if s[0] == "POST"]
     nodes = body["body"]["content"][0]["content"]
-    assert nodes == [{"type": "text", "text": "see [link|https://evil.example] cc `@admin`"}]
+    assert nodes == [{"type": "text", "text": "see [link|https://evil.example] cc @\u200badmin"}]
 
 
 def test_search_is_scoped_and_filters_foreign_projects(tmp_path):

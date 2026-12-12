@@ -139,7 +139,7 @@ def test_held_comment_can_be_rejected_and_never_posts(tmp_path):
 def test_held_comments_share_the_per_issue_cap(tmp_path):
     a = gh_agent(tmp_path)
     a.get("acme/secret#3")
-    for i in range(3):
+    for i in range(2):
         a.comment("acme/app#1", f"try {i}", "r1")
     with pytest.raises(ValueError, match="pending proposals"):
         a.comment("acme/app#1", "try 4", "r1")

@@ -15,8 +15,10 @@ Two clients with different powers:
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
+import unicodedata
 import uuid
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -67,7 +69,9 @@ CREATE TABLE IF NOT EXISTS audit (
 """
 
 PROPOSABLE_FIELDS = frozenset({"owner", "due_date", "status", "title"})
-MAX_PENDING_PER_ISSUE = 3
+MAX_PENDING_PER_ISSUE = 5          # all agents together, so one issue can't become a dump
+MAX_PENDING_PER_AGENT_ISSUE = 2    # one agent can't fill an issue's slots and block others
+MAX_PENDING_PER_AGENT = 20         # one looping or hijacked agent can't flood the whole queue
 MAX_EVIDENCE = 10
 PROPOSAL_TTL_DAYS = 7
 
@@ -97,15 +101,23 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
     )
 
 
-_CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+# Control, zero-width, bidi and Unicode line-break characters: refused in all agent text.
+# U+0085/U+2028/U+2029 start a new line for some bots (JavaScript regexes), and invisible
+# characters (U+2060-2064, U+FEFF) can hide a command at the start of a line.
+_CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200b-\u200f\u2028-\u202e"
+                      r"\u2060-\u2064\u2066-\u2069\ufeff]")
 # A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
 # 24 hex characters, or "<digits>:<uuid>".
 _OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
                     r"|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$",
                     re.ASCII)
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
-_SLASH_COMMAND = re.compile(r"(?m)^\s*/[A-Za-z][\w-]*")
-_MENTION = re.compile(r"(?<![\w`])@([A-Za-z0-9][A-Za-z0-9-]{0,38}(?:/[A-Za-z0-9_.-]+)?)")
+_SLASH_COMMAND = re.compile(r"(?m)^\s*[/.][A-Za-z][\w-]*")
+# Bot triggers that many repos match anywhere in a comment (e.g. contains('/approve')).
+DEFAULT_TRIGGERS = ("/approve", "/lgtm", "/merge", "/deploy", ".deploy", "/close", "/reopen", "/assign",
+                    "/unassign", "/retest", "/hold", "/cherry-pick", "/label", "/milestone", "/commitguard")
+# An @ not glued to a word (so a@b.com stays an email), or @ written as an HTML entity.
+_MENTION_LIKE = re.compile(r"(?<!\w)@|&#0*64;|&#x0*40;|&commat;", re.IGNORECASE)
 
 
 def _clean(value: str, field: str, max_len: int) -> str:
@@ -148,9 +160,18 @@ def prepare_comment(body: str) -> str:
     body = _clean(body, "comment", 4000)
     if not body:
         raise ValueError("comment body is empty")
-    if _SLASH_COMMAND.search(body):
-        raise ValueError("comments can't contain lines starting with a slash command (e.g. /close); rephrase it")
-    return _MENTION.sub(r"`@\1`", body)
+    folded = unicodedata.normalize("NFKC", body)  # fullwidth "／close" -> "/close"
+    if _SLASH_COMMAND.search(folded):
+        raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
+                         "rephrase it")
+    lowered = folded.casefold()
+    extra = [t.strip().casefold() for t in os.environ.get("COMMITGUARD_COMMENT_TRIGGERS", "").split(",") if t.strip()]
+    for trigger in (*DEFAULT_TRIGGERS, *extra):
+        if re.search(rf"(?:^|[^\w/.]){re.escape(trigger)}(?![\w-])", lowered):
+            raise ValueError(f"comments can't contain the bot command '{trigger}'; rephrase it")
+    # A zero-width space after every @ (and @ written as an HTML entity) means no
+    # mention is created and nobody is notified, whatever markdown surrounds it.
+    return _MENTION_LIKE.sub("@\u200b", body)
 
 
 class AgentClient:
@@ -218,11 +239,7 @@ class AgentClient:
         self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")  # count + insert as one unit, safe across processes
         try:
-            pending = self._conn.execute(
-                "SELECT COUNT(*) FROM proposals WHERE issue_id = ? AND state IN ('pending', 'applying')", (key,)
-            ).fetchone()[0]
-            if pending >= MAX_PENDING_PER_ISSUE:
-                raise ValueError(f"issue {key} already has {pending} pending proposals; wait for review")
+            self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
                 " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -239,6 +256,19 @@ class AgentClient:
         return {"proposal_id": pid, "issue_id": key, "state": "pending", "expires_in_days": PROPOSAL_TTL_DAYS,
                 "note": "Queued for human review. Nothing on the issue has changed."}
 
+    def _check_caps(self, key: str) -> None:
+        def count(where: str, *args: str) -> int:
+            return self._conn.execute(
+                f"SELECT COUNT(*) FROM proposals WHERE state IN ('pending', 'applying') AND {where}",  # noqa: S608
+                args).fetchone()[0]
+        if count("issue_id = ? AND agent_id = ?", key, self.agent_id) >= MAX_PENDING_PER_AGENT_ISSUE:
+            raise ValueError(f"you already have {MAX_PENDING_PER_AGENT_ISSUE} pending proposals on {key}; "
+                             "wait for review")
+        if count("agent_id = ?", self.agent_id) >= MAX_PENDING_PER_AGENT:
+            raise ValueError(f"you have {MAX_PENDING_PER_AGENT} pending proposals; wait for review")
+        if count("issue_id = ?", key) >= MAX_PENDING_PER_ISSUE:
+            raise ValueError(f"issue {key} already has {MAX_PENDING_PER_ISSUE} pending proposals; wait for review")
+
     def _hold_comment(self, key: str, body: str, target: str, sources: list[str], run_id: str) -> dict:
         """The leak guard: this run has read from a more private place than where the comment
         is going, so the comment waits in the review queue instead of being posted."""
@@ -249,11 +279,7 @@ class AgentClient:
         self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            pending = self._conn.execute(
-                "SELECT COUNT(*) FROM proposals WHERE issue_id = ? AND state IN ('pending', 'applying')", (key,)
-            ).fetchone()[0]
-            if pending >= MAX_PENDING_PER_ISSUE:
-                raise ValueError(f"issue {key} already has {pending} pending proposals; wait for review")
+            self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
                 " created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
