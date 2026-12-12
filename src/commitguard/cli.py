@@ -119,7 +119,8 @@ def main() -> None:
 
         from .review_server import review_app
         app = review_app(args.db, reviewer_tracker, os.environ.get("COMMITGUARD_APPROVAL_SIGNERS", ""))
-        uvicorn.run(app, host=os.environ.get("REVIEW_HOST", "127.0.0.1"), port=args.port, access_log=False)
+        uvicorn.run(app, host=os.environ.get("REVIEW_HOST", "127.0.0.1"), port=args.port, access_log=False,
+                    proxy_headers=False)
         return
 
     try:
@@ -136,6 +137,11 @@ def main() -> None:
     print(json.dumps(result, indent=2) if result != [] else "No pending proposals.")
 
 
+def decision_name(args) -> str:
+    """What the signature says: a leak acknowledgement is part of what is signed."""
+    return "approve+leak" if args.cmd == "approve" and getattr(args, "allow_leak", False) else args.cmd
+
+
 def local_command(args) -> Any:
     conn = connect(args.db)
     if args.cmd == "seed":
@@ -147,7 +153,7 @@ def local_command(args) -> Any:
     reviewer = ReviewerClient(conn, reviewer_tracker(conn), args.reviewer)
     signature = None
     if getattr(args, "sign_with", None):
-        signature = sign_decision(args.cmd, args.proposal_id, reviewer.digest(args.proposal_id),
+        signature = sign_decision(decision_name(args), args.proposal_id, reviewer.digest(args.proposal_id),
                                   os.path.expanduser(args.sign_with))
     if args.cmd == "approve":
         return reviewer.approve(args.proposal_id, allow_leak=args.allow_leak, signature=signature)
@@ -172,7 +178,8 @@ def remote_command(args) -> Any:
     match = [r for r in listing["proposals"] if r["id"] == args.proposal_id]
     if not match:
         raise LookupError(f"proposal {args.proposal_id} is not pending on {args.remote}")
-    signature = sign_decision(args.cmd, args.proposal_id, match[0]["digest"], os.path.expanduser(args.sign_with))
+    signature = sign_decision(decision_name(args), args.proposal_id, match[0]["digest"],
+                              os.path.expanduser(args.sign_with))
     payload = {"proposal_id": args.proposal_id, "decision": args.cmd, "signature": signature,
                "reason": getattr(args, "reason", ""), "allow_leak": getattr(args, "allow_leak", False)}
     return _remote(args.remote, "/decisions", payload)

@@ -266,7 +266,7 @@ class GitHubAgentTracker:
 
     def principal(self) -> str | None:
         """Canonical identity of this tracker's token, e.g. github:octocat (cached)."""
-        if not hasattr(self, "_principal"):
+        if getattr(self, "_principal", None) is None:  # a failed lookup is retried, never cached
             try:
                 me = self._http.request("GET", "/user") or {}
             except (RuntimeError, PermissionError):

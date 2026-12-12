@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess  # noqa: S404 - runs ssh-keygen with fixed argument lists, never a shell
 import tempfile
+import uuid
 from typing import Any
 
 from .store import audit, now
@@ -48,7 +49,7 @@ def proposal_digest(row: Any) -> str:
     """sha256 over everything the reviewer is deciding on. Any change to the proposal
     after it was shown (or signed) gives a different digest."""
     fields = {k: row[k] for k in ("id", "issue_id", "agent_id", "agent_principal", "changes", "before",
-                                  "rationale", "evidence", "created_at", "expires_at")}
+                                  "rationale", "evidence", "created_at", "expires_at", "decision_nonce")}
     return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -126,6 +127,14 @@ def _principals(signers_file: str, signature: str) -> list[str]:
         return names if found.returncode == 0 and len(names) == 1 else []
 
 
+def field_matches(field: str, wanted: Any, current: Any) -> bool:
+    """Did a proposed value land? An empty owner means unassigned (the tracker says None),
+    and closing as done or closed are the same state on trackers that can't tell them apart."""
+    if (wanted or None) == (current or None):
+        return True
+    return field == "status" and wanted in ("done", "closed") and current in ("done", "closed")
+
+
 class SqliteReviewerTracker(SqliteAgentTracker):
     def identity(self) -> str | None:
         return None
@@ -178,10 +187,8 @@ class GitHubReviewerTracker(GitHubAgentTracker):
             patch["labels"] = labels
         if "status" in changes:
             s = changes["status"]
-            if s in ("done", "closed"):
-                patch["state"] = "closed"
-            elif s == "open":
-                patch["state"] = "open"
+            # done/closed close the issue; open, in_progress and blocked mean it's live again.
+            patch["state"] = "closed" if s in ("done", "closed") else "open"
             labels = [l for l in labels if not l.startswith("status:")] + [f"status:{s}"]
             patch["labels"] = labels
         if patch:
@@ -201,12 +208,13 @@ class ReviewerClient:
        stays in 'applying' (it can't be approved again) and `commitguard reconcile` resolves it.
     """
 
-    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str):
+    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None):
+        signers = signers or os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
         name = (reviewer or "").strip()
         verified = tracker.identity() if hasattr(tracker, "identity") else None
         if verified:
             name = verified
-        if not name and os.environ.get("COMMITGUARD_APPROVAL_SIGNERS"):
+        if not name and signers:
             name = "awaiting signature"  # each decision's signature names the human
         if not name or name.casefold().startswith("agent:"):
             raise PermissionError("a named human reviewer is required")
@@ -217,7 +225,7 @@ class ReviewerClient:
         fn = getattr(tracker, "principal", None)
         found = fn() if fn else None
         self.principals = {p for p in (found or "").split(",") if p}
-        self.signers = os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
+        self.signers = signers
 
     def digest(self, proposal_id: str) -> str:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -265,9 +273,11 @@ class ReviewerClient:
 
     def _release(self, proposal_id: str, reason: str) -> None:
         with self._conn:
+            # A new nonce changes the digest, so a signature made for this attempt can't be
+            # replayed later (say, after the issue drifts back to the values it had).
             self._conn.execute(
-                "UPDATE proposals SET state = 'pending', reviewer = NULL WHERE id = ? AND state = 'applying'",
-                (proposal_id,))
+                "UPDATE proposals SET state = 'pending', reviewer = NULL, decision_nonce = ? "
+                "WHERE id = ? AND state = 'applying'", (uuid.uuid4().hex, proposal_id))
             audit(self._conn, self.reviewer, "approve_aborted", {"proposal": proposal_id, "reason": reason})
 
     def approve(self, proposal_id: str, allow_leak: bool = False, signature: str | None = None) -> dict:
@@ -276,12 +286,17 @@ class ReviewerClient:
             pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
             if pre is None:
                 raise LookupError(f"proposal {proposal_id} not found")
-            self._check_signature(pre, "approve", signature)
+            self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature)
         row = self._claim(proposal_id, "applying")
         if self.signers and proposal_digest(row) != proposal_digest(pre):
             self._release(proposal_id, "proposal changed after signing")
             raise PermissionError("the proposal changed after it was signed")
         agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
+        if self.principals and not agent_principals:
+            # Fail closed: without the agent's account we can't rule out self-approval.
+            self._release(proposal_id, "agent account unknown")
+            raise PermissionError("this proposal doesn't record which account the agent used, so "
+                                  "self-approval can't be ruled out; reject it and let the agent re-propose")
         if row["agent_id"].casefold() == self.reviewer.casefold() or agent_principals & self.principals:
             self._release(proposal_id, "self-approval")
             raise PermissionError("the reviewer token belongs to the same account as the agent's token; "
@@ -316,6 +331,7 @@ class ReviewerClient:
                     self._finalize(proposal_id, row, changes)
             else:
                 self._tracker.apply(row["issue_id"], changes, self.reviewer)
+                self._verify_landed(row["issue_id"], changes)
                 with self._conn:
                     self._finalize(proposal_id, row, changes)
         except ApplyUncertain as exc:
@@ -333,6 +349,20 @@ class ReviewerClient:
             raise
         return {"proposal_id": proposal_id, "state": "approved", "applied": changes,
                 "reviewer": self.reviewer, "reviewer_verified": self.verified}
+
+    def _verify_landed(self, issue_id: str, changes: dict) -> None:
+        """Re-read after writing: GitHub silently drops assignee and label changes from an
+        account without triage access, and an answered write isn't proof it took effect."""
+        if "comment" in changes:
+            return
+        try:
+            current = self._tracker.get(issue_id) or {}
+        except Exception as exc:
+            raise ApplyUncertain(f"wrote to {issue_id} but couldn't re-read it ({type(exc).__name__})") from None
+        missing = [f for f, v in changes.items() if not field_matches(f, v, current.get(f))]
+        if missing:
+            raise ApplyUncertain(f"the tracker accepted the write but {', '.join(missing)} didn't change "
+                                 "(does the reviewer account have triage access?)")
 
     def _finalize(self, proposal_id: str, row: sqlite3.Row, changes: dict) -> None:
         cur = self._conn.execute(
@@ -365,9 +395,7 @@ class ReviewerClient:
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
         posted = [str(c.get("body", "")) for c in current.get("comments", [])]
-        landed = {f: (any(v[:200] in b for b in posted) if f == "comment" else
-                      current.get(f) == v or (f == "status" and v in ("done", "closed")
-                                              and current.get(f) in ("done", "closed")))
+        landed = {f: (any(v[:200] in b for b in posted) if f == "comment" else field_matches(f, v, current.get(f)))
                   for f, v in changes.items()}
         applied = all(landed.values())
         if any(landed.values()) and not applied:

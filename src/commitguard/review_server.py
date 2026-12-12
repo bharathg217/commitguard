@@ -44,20 +44,38 @@ def _redact(row: dict) -> dict:
             "leak_sources": bool(row.get("leak_sources"))}
 
 
-def review_app(db_path: str, tracker_factory, signers_file: str):
+DEFAULT_REVIEW_HOSTS = "localhost,localhost:*,127.0.0.1,127.0.0.1:*"
+
+
+def _host_allowed(host: str, allowed: list[str]) -> bool:
+    name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+    return any(host == a or (a.endswith(":*") and name == a[:-2]) for a in allowed)
+
+
+def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: list[str] | None = None):
     """ASGI app. tracker_factory(conn) returns the reviewer tracker holding the write credential."""
     if not signers_file or not os.path.isfile(signers_file):
         raise SystemExit("review-server needs COMMITGUARD_APPROVAL_SIGNERS (an ssh allowed_signers file): "
                          "signatures are its only authentication")
 
+    hosts = allowed_hosts or [h.strip() for h in os.environ.get("REVIEW_ALLOWED_HOSTS", DEFAULT_REVIEW_HOSTS)
+                              .split(",") if h.strip()]
+
     def client() -> ReviewerClient:
         conn = connect(db_path)
-        return ReviewerClient(conn, tracker_factory(conn), "awaiting signature")
+        return ReviewerClient(conn, tracker_factory(conn), "awaiting signature", signers=signers_file)
+
+    def lister() -> ReviewerClient:
+        # Listing only reads the queue: no tracker, so anonymous requests spend no API quota.
+        from .review import SqliteReviewerTracker
+        conn = connect(db_path)
+        return ReviewerClient(conn, SqliteReviewerTracker(conn), "viewer", signers=signers_file)
 
     def signed_listing(headers: dict[str, str]) -> bool:
         sig = headers.get("x-commitguard-signature")
         stamp = headers.get("x-commitguard-time", "")
-        if not sig or not stamp.isdigit() or abs(time.time() - int(stamp)) > LIST_WINDOW_SECONDS:
+        if not sig or not (stamp.isascii() and stamp.isdigit()) or len(stamp) > 12 \
+                or abs(time.time() - int(stamp)) > LIST_WINDOW_SECONDS:
             return False
         try:
             armored = base64.b64decode(sig, validate=True).decode("ascii")
@@ -89,21 +107,26 @@ def review_app(db_path: str, tracker_factory, signers_file: str):
             return
         headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         method, path = scope.get("method"), scope.get("path")
+        if not _host_allowed(headers.get("host", ""), hosts):
+            return await respond(send, 421, {"error": "host not allowed"})
         if method == "GET" and path == "/healthz":
             return await respond(send, 200, {"ok": True})
         if method == "GET" and path == "/proposals":
-            rows = client().pending()
+            rows = lister().pending()
             if signed_listing(headers):
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
         if method == "POST" and path == "/decisions":
             try:
                 data = json.loads(await read_body(receive) or b"{}")
+                if not isinstance(data, dict):
+                    return await respond(send, 400, {"error": "send a JSON object"})
                 pid, decision = str(data.get("proposal_id", "")), data.get("decision")
                 signature = str(data.get("signature", ""))
                 reviewer = client()
                 if decision == "approve":
-                    result = reviewer.approve(pid, allow_leak=bool(data.get("allow_leak")), signature=signature)
+                    # Only a JSON true counts, and the signature itself must say "approve+leak".
+                    result = reviewer.approve(pid, allow_leak=data.get("allow_leak") is True, signature=signature)
                 elif decision == "reject":
                     result = reviewer.reject(pid, str(data.get("reason", ""))[:500], signature=signature)
                 else:

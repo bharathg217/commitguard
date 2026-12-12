@@ -20,6 +20,7 @@ def gh_issue(repo, num, body="text"):
 class FakeGH(GitHubHTTP):
     sent: list = []
     fail_meta = False
+    patched: dict = {}  # (repo, number) -> PATCH bodies applied
 
     def request(self, method, path, body=None):
         if not self._allowed(method, path.split("?", 1)[0]):
@@ -33,7 +34,13 @@ class FakeGH(GitHubHTTP):
             return None if private is None else {"private": private,
                                                  "visibility": "private" if private else "public"}
         if method == "GET" and len(parts) == 5 and parts[3] == "issues":
-            return gh_issue(f"{parts[1]}/{parts[2]}", int(parts[4]), "SECRET roadmap: acquire Initech")
+            from test_github_backend import apply_patch
+            raw = gh_issue(f"{parts[1]}/{parts[2]}", int(parts[4]), "SECRET roadmap: acquire Initech")
+            return apply_patch(raw, FakeGH.patched.get((parts[2], parts[4]), {}))
+        if method == "PATCH":
+            key = (parts[2], parts[4])
+            FakeGH.patched[key] = {**FakeGH.patched.get(key, {}), **body}
+            return {}
         if method == "GET" and path.startswith("/search/issues"):
             return {"items": [gh_issue("acme/secret", 3)]}
         if method == "GET" and "/comments" in path:
@@ -47,7 +54,7 @@ class FakeGH(GitHubHTTP):
 
 @pytest.fixture(autouse=True)
 def reset():
-    FakeGH.sent, FakeGH.fail_meta = [], False
+    FakeGH.sent, FakeGH.fail_meta, FakeGH.patched = [], False, {}
     FakeJira.sent, FakeJira.state = [], {}
 
 
@@ -67,7 +74,7 @@ def test_private_read_then_public_comment_is_held_not_posted(tmp_path):
     assert res["state"] == "held" and "github:acme/secret" in res["note"]
     assert posts() == []
     [p] = a.my_proposals("pending")
-    assert p["changes"] == {"comment": "FYI: SECRET roadmap: acquire Initech"}
+    assert "Initech" not in str(p) and "held comment" in p["changes"]["comment"]  # never echoed back
 
 
 def test_search_results_count_as_read(tmp_path):

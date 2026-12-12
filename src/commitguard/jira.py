@@ -210,7 +210,7 @@ class JiraAgentTracker:
         return f"jira:{urllib.parse.urlsplit(self._site).hostname}/{project}"
 
     def principal(self) -> str | None:
-        if not hasattr(self, "_principal"):
+        if getattr(self, "_principal", None) is None:  # a failed lookup is retried, never cached
             try:
                 me = self._http.request("GET", f"{_API}/myself") or {}
             except (RuntimeError, PermissionError):
@@ -303,6 +303,8 @@ class RoutedAgentTracker:
 
     def principal(self) -> str | None:
         found = [t.principal() for t in (self._github, self._jira) if t is not None]
+        if any(p is None for p in found):  # all identities known, or none: never a partial set
+            return None
         return ",".join(sorted(p for p in found if p)) or None
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:

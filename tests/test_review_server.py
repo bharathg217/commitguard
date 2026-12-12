@@ -41,7 +41,7 @@ def broker(tmp_path, monkeypatch):
     seed(conn)
     agent = AgentClient(conn, SqliteAgentTracker(conn), "bot")
     pid = agent.propose("ENG-101", {"title": "Secret: acquiring Initech"}, "rename", ["e"], "r1")["proposal_id"]
-    app = review_app(db, SqliteReviewerTracker, str(signers))
+    app = review_app(db, SqliteReviewerTracker, str(signers), allowed_hosts=["broker"])
     return {"app": app, "human": human, "stranger": stranger, "pid": pid, "db": db, "signers": str(signers),
             "tmp": tmp_path}
 

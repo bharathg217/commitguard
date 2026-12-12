@@ -42,6 +42,22 @@ class FakeJira(JiraHTTP):
             return {"issues": [issue(), issue(key="SEC-1")]}
         if method == "POST" and path.endswith("/comment"):
             return {"id": "10001"}
+        if method == "PUT" and path == "/rest/api/3/issue/ENG-7":
+            cur = FakeJira.state.setdefault("issue", issue())
+            f = body["fields"]
+            if "summary" in f:
+                cur["fields"]["summary"] = f["summary"]
+            if "duedate" in f:
+                cur["fields"]["duedate"] = f["duedate"]
+            if "assignee" in f:
+                cur["fields"]["assignee"] = ({"accountId": f["assignee"]["accountId"], "displayName": "?"}
+                                             if f["assignee"] else None)
+            return None
+        if method == "POST" and path.endswith("/transitions"):
+            cur = FakeJira.state.setdefault("issue", issue())
+            target = {"11": ("To Do", "new", "1"), "31": ("Done", "done", "3")}[body["transition"]["id"]]
+            cur["fields"]["status"] = {"name": target[0], "id": target[2], "statusCategory": {"key": target[1]}}
+            return None
         if method == "GET" and path.endswith("/transitions"):
             return {"transitions": [
                 {"id": "11", "to": {"name": "To Do", "statusCategory": {"key": "new"}}},

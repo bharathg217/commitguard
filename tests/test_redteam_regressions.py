@@ -25,6 +25,7 @@ class FakeHTTP(GitHubHTTP):
     sent: list = []
     search_items: list = []
     patch_fails = False
+    patched: dict = {}  # fields written by PATCH, laid over ISSUE
 
     def request(self, method, path, body=None):
         if not self._allowed(method, path.split("?", 1)[0]):
@@ -35,19 +36,21 @@ class FakeHTTP(GitHubHTTP):
         if path == "/user":
             return {"login": "agent-bot" if self._token == "t" else "real-reviewer"}
         if method == "GET" and path.endswith("/issues/7"):
-            return dict(ISSUE)
+            from test_github_backend import apply_patch
+            return apply_patch(ISSUE, FakeHTTP.patched) if FakeHTTP.patched else dict(ISSUE)
         if method == "GET" and "/comments" in path:
             return []
         if method == "PATCH":
             if FakeHTTP.patch_fails:
                 raise RuntimeError("GitHub 502")
+            FakeHTTP.patched = {**FakeHTTP.patched, **body}
             return {}
         return {"id": 1, "html_url": "u"}
 
 
 @pytest.fixture(autouse=True)
 def reset():
-    FakeHTTP.sent, FakeHTTP.search_items, FakeHTTP.patch_fails = [], [], False
+    FakeHTTP.sent, FakeHTTP.search_items, FakeHTTP.patch_fails, FakeHTTP.patched = [], [], False, {}
 
 
 def gh_agent(tmp_path):

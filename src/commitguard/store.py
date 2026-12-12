@@ -99,7 +99,7 @@ def connect(path: str | Path) -> sqlite3.Connection:
     conn.execute("PRAGMA foreign_keys = ON")
     conn.executescript(SCHEMA)
     have = {r[1] for r in conn.execute("PRAGMA table_info(proposals)")}
-    for column in ("agent_principal", "leak_sources"):
+    for column in ("agent_principal", "leak_sources", "decision_nonce"):
         if column not in have:  # databases created by older versions
             conn.execute(f"ALTER TABLE proposals ADD COLUMN {column} TEXT")  # noqa: S608 - fixed names
     conn.commit()
@@ -124,12 +124,15 @@ _OWNER = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})"
                     r"|[0-9a-f]{24}|[0-9]{1,10}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$",
                     re.ASCII)
 _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
-_SLASH_COMMAND = re.compile(r"(?m)^\s*[/.][A-Za-z][\w-]*")
+# A command at the start of a line, also behind markdown quote or list markers ("> /ok", "- /ok").
+_SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
+_URL = re.compile(r"https?://\S+", re.IGNORECASE)
+_EMAIL = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")
 # Bot triggers that many repos match anywhere in a comment (e.g. contains('/approve')).
 DEFAULT_TRIGGERS = ("/approve", "/lgtm", "/merge", "/deploy", ".deploy", "/close", "/reopen", "/assign",
                     "/unassign", "/retest", "/hold", "/cherry-pick", "/label", "/milestone", "/commitguard")
 # An @ not glued to a word (so a@b.com stays an email), or @ written as an HTML entity.
-_MENTION_LIKE = re.compile(r"(?<!\w)@|&#0*64;|&#x0*40;|&commat;", re.IGNORECASE)
+_MENTION_LIKE = re.compile(r"@|&#0*64;|&#x0*40;|&commat;", re.IGNORECASE)
 
 
 def _clean(value: str, field: str, max_len: int) -> str:
@@ -176,14 +179,21 @@ def prepare_comment(body: str) -> str:
     if _SLASH_COMMAND.search(folded):
         raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
                          "rephrase it")
-    lowered = folded.casefold()
+    # Many bots match a trigger anywhere in a comment (contains('/approve')), so any occurrence
+    # outside a URL is refused, however it is glued to the text around it.
+    lowered = _URL.sub(" ", folded).casefold()
     extra = [t.strip().casefold() for t in os.environ.get("COMMITGUARD_COMMENT_TRIGGERS", "").split(",") if t.strip()]
     for trigger in (*DEFAULT_TRIGGERS, *extra):
-        if re.search(rf"(?:^|[^\w/.]){re.escape(trigger)}(?![\w-])", lowered):
+        if trigger in lowered:
             raise ValueError(f"comments can't contain the bot command '{trigger}'; rephrase it")
-    # A zero-width space after every @ (and @ written as an HTML entity) means no
-    # mention is created and nobody is notified, whatever markdown surrounds it.
-    return _MENTION_LIKE.sub("@\u200b", body)
+    # A zero-width space after every @ (and @ written as an HTML entity) that isn't part of an
+    # email address: no mention is created and nobody is notified.
+    emails = {m.span() for m in _EMAIL.finditer(body)}
+
+    def defuse(m: re.Match) -> str:
+        inside_email = any(a <= m.start() < b for a, b in emails)
+        return m.group(0) if inside_email and m.group(0) == "@" else "@\u200b"
+    return _MENTION_LIKE.sub(defuse, body)
 
 
 class AgentClient:
@@ -234,6 +244,17 @@ class AgentClient:
             fn = getattr(self._tracker, "principal", None)
             self._principal = fn() if fn else None
         return self._principal
+
+    def _required_principal(self) -> str | None:
+        """Fail closed: on a real tracker, a proposal is filed only when we know which
+        account the agent's token belongs to, so approval can refuse that same account."""
+        if getattr(self._tracker, "principal", None) is None:
+            return None  # the local demo tracker has no accounts
+        principal = self.principal()
+        if not principal:
+            raise ValueError("couldn't confirm which tracker account the agent's token belongs to "
+                             "(GitHub /user or Jira /myself failed); nothing was filed, try again")
+        return principal
 
     def search(self, query: str = "", status: str | None = None, limit: int = 20) -> list[dict]:
         if status is not None and status not in STATUSES:
@@ -290,18 +311,19 @@ class AgentClient:
         # the reviewer if this agent has read somewhere more private.
         leak = self._sources_for(issue) if "title" in changes else []
         pid = f"p_{uuid.uuid4().hex[:10]}"
-        principal = self.principal()
+        principal = self._required_principal()
         self._conn.commit()
         self._conn.execute("BEGIN IMMEDIATE")  # count + insert as one unit, safe across processes
         try:
             self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
-                " created_at, expires_at, agent_principal, leak_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, expires_at, agent_principal, leak_sources, decision_nonce)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, key, self.agent_id, run_id, json.dumps(changes, sort_keys=True),
                  json.dumps(before, sort_keys=True), rationale, json.dumps(evidence), now(),
                  (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
-                 principal, json.dumps(leak) if leak else None),
+                 principal, json.dumps(leak) if leak else None, uuid.uuid4().hex),
             )
             audit(self._conn, f"agent:{self.agent_id}", "propose",
                   {"issue": key, "proposal": pid, "run": run_id, "changes": changes})
@@ -329,6 +351,7 @@ class AgentClient:
         """The leak guard: this run has read from a more private place than where the comment
         is going, so the comment waits in the review queue instead of being posted."""
         pid = f"p_{uuid.uuid4().hex[:10]}"
+        principal = self._required_principal()
         where = "a public place" if target == PUBLIC else target
         rationale = (f"Held by the leak guard: this run read from {', '.join(sources)}, "
                      f"and the comment would be visible in {where}.")
@@ -338,11 +361,12 @@ class AgentClient:
             self._check_caps(key)
             self._conn.execute(
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
-                " created_at, expires_at, agent_principal, leak_sources) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " created_at, expires_at, agent_principal, leak_sources, decision_nonce)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (pid, key, self.agent_id, run_id, json.dumps({"comment": body}), "{}", rationale,
                  json.dumps(sources), now(),
                  (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
-                 self.principal(), json.dumps(sources)),
+                 principal, json.dumps(sources), uuid.uuid4().hex),
             )
             audit(self._conn, f"agent:{self.agent_id}", "comment_held",
                   {"issue": key, "proposal": pid, "run": run_id, "read_from": sources, "target": target})
@@ -362,4 +386,8 @@ class AgentClient:
         rows = [dict(r) for r in self._conn.execute(sql + " ORDER BY created_at", args)]
         for r in rows:
             r["changes"] = json.loads(r["changes"])
+            if "comment" in r["changes"]:
+                # A held comment may carry private text: never hand it back to the agent, which
+                # could repost it once its leak-guard memory has expired.
+                r["changes"] = {"comment": f"(held comment, {len(r['changes']['comment'])} characters, not shown)"}
         return rows
