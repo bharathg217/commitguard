@@ -166,7 +166,9 @@ jobs:
           tags: |
             ${{ env.IMAGE }}:${{ needs.build.outputs.version }}
             ${{ env.IMAGE }}:latest
-          build-args: PYTHON_IMAGE=${{ steps.base.outputs.image }}
+          build-args: |
+            PYTHON_IMAGE=${{ steps.base.outputs.image }}
+            SECURITY_REFRESH=${{ github.run_id }}
           labels: |
             org.opencontainers.image.version=${{ needs.build.outputs.version }}
             org.opencontainers.image.revision=${{ github.sha }}

@@ -32,7 +32,12 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 # Apply Debian security fixes released since the base image was built (Trivy gates on these).
-RUN apt-get update \
+# SECURITY_REFRESH makes this layer rebuild: CI passes today's date (at least daily), a release passes its
+# run id (always fresh). Without it the build cache replays the first day's upgrade forever, and Debian
+# fixes released later never reach the image.
+ARG SECURITY_REFRESH=unset
+RUN echo "Debian security updates, refresh ${SECURITY_REFRESH}" \
+    && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
