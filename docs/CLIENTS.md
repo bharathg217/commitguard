@@ -1,6 +1,6 @@
 # Use CommitGuard with your AI tool
 
-CommitGuard is a standard MCP server, so it works with any MCP client. Every client starts it one of two ways: it runs a command and talks over **stdio** (most editors), or it connects to a URL over **streamable HTTP** (a shared or hosted server). Both are tested on every change on Linux and Windows, and every night on macOS too. The tests use the official MCP client SDK and the MCP Inspector.
+CommitGuard is a standard MCP server, so it works with any MCP client. Every client starts it one of two ways: it runs a command and talks over **stdio** (most editors), or it connects to a URL over **streamable HTTP** (a shared or hosted server). Both are tested on every push on Linux (Python 3.11 to 3.13) and Windows (3.12), and every night on macOS; on pull requests only the Linux runs block a merge. The tests use the official MCP client SDK and the MCP Inspector.
 
 ## 1. Install
 
@@ -36,7 +36,7 @@ claude mcp add --env COMMITGUARD_DB=$HOME/commitguard.db --env COMMITGUARD_AGENT
   --transport stdio commitguard -- commitguard-server
 ```
 
-Add `--scope project` to share it with your team through `.mcp.json` in the repository.
+Add `--scope project` to share it with your team through `.mcp.json` in the repository. Don't put a real tracker token there: the agent can read that file. For real tokens, use the [broker](BROKER.md).
 
 ### Claude Desktop
 
@@ -172,7 +172,7 @@ COMMITGUARD_AGENT_KEYS=claude-code=<hash printed above> \
 COMMITGUARD_ALLOWED_HOSTS=mcp.example.com HOST=0.0.0.0 PORT=8080 commitguard-server
 ```
 
-Without agent keys the server only listens on 127.0.0.1. Each key is its own agent, with its own identity in proposals and logs and its own leak-guard memory. Every request must carry `Authorization: Bearer <key>`; without it the server answers 401. Put it behind HTTPS. Client examples (add the header with your client's headers setting where it isn't shown):
+Without agent keys the server refuses to listen on anything but 127.0.0.1, unless `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` says something in front authenticates every request. Each key is its own agent, with its own identity in proposals and logs and its own leak-guard memory. Every request must carry `Authorization: Bearer <key>`; without it the server answers 401 (except `/healthz`, `/readyz` and `/metrics`; turn metrics off with `COMMITGUARD_METRICS=0` on exposed hosts). Put it behind HTTPS. Client examples (add the header with your client's headers setting where it isn't shown):
 
 | Client | Remote config |
 |---|---|
@@ -200,7 +200,7 @@ stdio, for an editor (data kept in a named volume):
 }
 ```
 
-HTTP: `docker run -p 127.0.0.1:8080:8080 -v commitguard-data:/data ghcr.io/bharathg217/commitguard:0.3.3`, then connect to `http://localhost:8080/mcp`.
+HTTP: make a key with `commitguard new-agent-key my-agent`, then `docker run -p 127.0.0.1:8080:8080 -v commitguard-data:/data -e COMMITGUARD_AGENT_KEYS=my-agent=<hash> ghcr.io/bharathg217/commitguard:<version>` and connect to `http://localhost:8080/mcp` with the header `Authorization: Bearer <key>`. (The container listens on all interfaces inside Docker, so it refuses to start without agent keys.)
 
 ## What is tested, and where
 

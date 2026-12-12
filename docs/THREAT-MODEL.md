@@ -19,10 +19,10 @@ Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a ma
 | Boundary | Enforced by | Holds when |
 |---|---|---|
 | The agent can't change commitments | No such tool; the agent client has no write method; the HTTP client allows only reads and comment posts; the reviewer code isn't loaded by the server (tested) | CommitGuard is the agent's only route to the tracker |
-| The agent can't use the tracker token directly | Broker deployment: the token lives where the agent can't read it; agents hold only CommitGuard keys | The broker is isolated from the agent ([BROKER.md](BROKER.md)) |
-| Only a person approves | Separate reviewer process and account; approval refused when the reviewer's account is the agent's; optional signatures from keys that need a fingerprint per use | Signing key requires user presence; reviewer token out of the agent's reach |
+| The agent can't use the tracker token or change CommitGuard's state | Broker deployment: tokens, database and `allowed_signers` live where the agent can't read or write them; agents hold only CommitGuard keys | The broker is isolated from the agent ([BROKER.md](BROKER.md)) |
+| Only a person approves | Separate reviewer process and account; approval refused when the reviewer's account is the agent's, or when the agent's account is unknown; optional signatures, single-use per attempt, from keys that need a confirmed prompt per use | Signing key requires user presence and is used only for CommitGuard; the agent can't reach the signing socket; reviewer token out of the agent's reach |
 | Approval matches what was reviewed | Before-values plus a fingerprint of the raw issue state; a digest of the whole proposal under each signature | Up to the re-check-to-write window: neither tracker has conditional issue updates |
-| Private content stays put | Leak guard: per-agent memory (24 h, in the database) of private places read; comments to more public places held; titles after private reads flagged | Content was read through CommitGuard |
+| Private content stays put | Leak guard: per-agent memory (24 h, in the database) of private places read; comments to more public places held; titles after private reads need a signed-off acknowledgement; held text is never echoed back to the agent | Content was read through CommitGuard, within the last 24 hours |
 | Comments don't act | Refusal of command lines, known triggers and hidden or look-alike characters; mentions defused with a zero-width space | The automation's trigger is a known pattern, or added to `COMMITGUARD_COMMENT_TRIGGERS` |
 | The queue stays usable | Caps per agent per issue, per agent and per issue; 7-day expiry; claims released on failure | n/a |
 
@@ -33,7 +33,9 @@ Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a ma
 - **Reviewer judgement:** the rationale and evidence are written by the agent and can be persuasive. Reviewers should read the diff and before-values first.
 - **Race window:** a human edit landing between approval's re-check and its write isn't detected.
 - **Audit integrity:** the audit log lives in the broker's database; protect the broker host.
+- **The signing prompt:** it doesn't show which proposal is being signed. A process that can reach the signing agent can ask for a signature at a moment you expect one.
+- **Unauthenticated health endpoints:** `/healthz`, `/readyz` and `/metrics` answer without a key; metrics show call counts by outcome.
 
 ## How it's tested
 
-Every attack found in reviews becomes a permanent regression test (`tests/test_redteam_*.py`), alongside property-based fuzzing of every validator and random sequences of agent calls. A scheduled red-team run tries new attacks every day. See [ENGINEERING.md](ENGINEERING.md).
+Every attack found in reviews becomes a permanent regression test (`tests/test_redteam_*.py`, by review round), alongside property-based fuzzing of every validator and random sequences of agent calls. See [ENGINEERING.md](ENGINEERING.md).

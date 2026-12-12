@@ -2,9 +2,9 @@
 
 Coding agents (Claude Code, Cursor, Copilot agent mode, Cline and others) can run shell commands. If CommitGuard runs as a local process with the tracker token in its config, the agent can read that token and go around CommitGuard. In a broker deployment:
 
-- the **MCP server** holds the agent's tracker token, and each agent gets only a **CommitGuard key**, which can't write to GitHub or Jira;
+- the **MCP server** holds the agent's tracker token, and each agent gets only a **CommitGuard key**, which can read and comment but can't change issue fields;
 - a separate **review-server** holds the reviewer's tracker token and applies a decision only when it carries **your signature**;
-- your signing key needs **your fingerprint for every signature**, so no process can approve for you.
+- your signing key needs you to **confirm a Touch ID or security-key prompt for every signature**, so nothing can approve without that confirmation.
 
 ```
  agent (shell, editor)                 broker (where the agent can't read files or run docker)
@@ -21,15 +21,17 @@ What matters is that the agent can't read the broker's files or environment, and
 
 | Option | Cost | Isolation |
 |---|---|---|
-| **Agent in a dev container**, broker on your machine | Free | The agent sees only the project folder; no Docker socket, no home folder. Recommended on a laptop. |
-| **Broker as a separate OS user** (a launchd or systemd service) | Free | Works if the agent runs as you and can't read that user's files. Don't give your user access to the broker's Docker. |
+| **Agent in a dev container**, broker on your machine | Free | The agent sees only the project folder: no Docker socket, no home folder. Turn off Git credential sharing and SSH-agent forwarding for that container (VS Code Dev Containers share both by default), or the agent gets a GitHub login and your signing socket. Recommended on a laptop. |
+| **Broker as a separate OS user** (a launchd or systemd service) | Free | Keeps the tokens and database away from an agent running as you. Weaker for signing: an agent running as you can reach your signing agent and trigger prompts, so confirm only prompts you started. Don't give your user access to the broker's Docker. |
 | **Broker on another machine** (a server, a VM, a team host) | Hosting cost, if any | Strongest separation; needed for a team. |
 
 If the agent runs as you, on the same machine, with Docker access, a broker on that machine does not isolate the tokens. Pick another option.
 
 ## 2. Make a signing key that needs you
 
-On a Mac, [Secretive](https://github.com/maxgoedjen/secretive) (free, open source) keeps an SSH key in the Secure Enclave. Create a key with **Requires Authentication** turned on (it can't be changed later), and turn off any option that keeps approvals unlocked for a period. Every signature then asks for Touch ID or an Apple Watch. A FIDO2 security key (`ssh-keygen -t ed25519-sk -O verify-required`) works the same way on any OS.
+On a Mac, [Secretive](https://github.com/maxgoedjen/secretive) (free, open source) keeps an SSH key in the Secure Enclave. Create a key with the strictest authentication level it offers (biometric only, if available; the level can't be changed later), and turn off any option that keeps approvals unlocked for a period. Point `SSH_AUTH_SOCK` at Secretive's socket when you sign. Every signature then needs a Touch ID (or, at lower levels, Apple Watch or your login password) confirmation. A FIDO2 security key (`ssh-keygen -t ed25519-sk -O verify-required`) works on any OS: each signature needs your PIN (or fingerprint, on a biometric key) and a touch.
+
+Use this key only for CommitGuard. The prompt shows which program asked, not which proposal is being signed, so confirm only prompts you started yourself.
 
 Put the public key in an `allowed_signers` file for the broker:
 
@@ -63,7 +65,7 @@ Give the agent's MCP client the server URL and its key (see [CLIENTS.md](CLIENTS
 claude mcp add --transport http commitguard http://127.0.0.1:8080/mcp --header "Authorization: Bearer <key>"
 ```
 
-From a dev container, use the host's address instead of 127.0.0.1, and add it to `COMMITGUARD_ALLOWED_HOSTS`.
+From a dev container, the broker must listen where the container can reach it: on Docker Desktop, `host.docker.internal`; on Linux Docker Engine, bind the broker to the Docker bridge address (often 172.17.0.1) rather than 127.0.0.1. Then set `COMMITGUARD_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,host.docker.internal:*` (setting it replaces the default, and entries need a port or `:*`).
 
 ## 5. Review
 
@@ -73,6 +75,6 @@ commitguard approve p_123 --remote http://127.0.0.1:8090 --sign-with ~/path/to/k
 commitguard reject  p_456 --remote http://127.0.0.1:8090 --sign-with ~/path/to/key.pub --reason "not done"
 ```
 
-Without a signature the review-server shows only ids, issues, agents, field names, states and digests: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision on one proposal exactly as stored; it can't be reused for another proposal, for the other decision, or after the proposal changes.
+Without a signature the review-server shows only ids, issues, agents, field names, states and digests: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored. It can't be reused for another proposal or the other decision, after the proposal changes, or after any refused attempt. A signed listing request is valid for 5 minutes.
 
 Approving from GitHub or Jira itself (reply on the issue, verified by a workflow holding the reviewer token) is on the roadmap. It will use the same signatures, because a plain comment can be posted by anything holding your GitHub login.

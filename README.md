@@ -9,7 +9,7 @@
 
 **Human approval for AI changes to GitHub Issues and Jira.**
 
-Your AI agent can read issues, comment and suggest changes. Reassigning, closing, re-dating or renaming an issue waits for a person, and private content can't quietly end up somewhere public.
+Your AI agent can read issues, comment and suggest changes. Reassigning, closing, re-dating or renaming an issue waits for a person, and a comment that could carry private content the agent read through CommitGuard waits for a person before going anywhere more public.
 
 **Why this exists.** An issue tracker is full of text written by strangers, and an agent reads all of it. A malicious issue can tell an agent to close tickets, reassign work, or copy a private issue into a public comment. That has happened with real tools: a public GitHub issue steered an agent into leaking private-repo data ([Invariant Labs, 2025](https://invariantlabs.ai/blog/mcp-github-vulnerability)), and again in 2026 with GitHub's own agent workflows ([The Hacker News](https://thehackernews.com/2026/07/public-github-issue-could-trick-github.html)). Simon Willison calls the pattern [the lethal trifecta](https://simonwillison.net/2025/Jun/16/the-lethal-trifecta/): private data, untrusted text and a way to send it out.
 
@@ -18,9 +18,9 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 - **No tool changes a commitment.** The agent gets `search_issues`, `get_issue`, `add_comment`, `propose_update` and `list_my_proposals`. There is no assign, close or edit tool, and CommitGuard's own HTTP client refuses those calls even though tracker tokens allow them.
 - **Proposals, not edits.** A change to owner, due date, status or title becomes a proposal with a rationale and evidence. The agent keeps working; a person approves or rejects later.
 - **Approval is checked against what the agent saw.** If the issue changed after the proposal (state, title, assignees, labels, Jira status), approval is refused. Neither GitHub nor Jira offers conditional issue updates, so a short window between the re-check and the write remains.
-- **Leak guard.** CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) an agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs explicit sign-off.
-- **Comments can't trigger bots.** Lines starting with a slash or dot command, known bot triggers (`/approve`, `/merge`, `.deploy`...) and @mentions are refused or defused.
-- **Approvals only a person can make (optional).** Decisions can require an SSH signature from a key that needs your fingerprint for every use, such as a Mac's Secure Enclave with Touch ID. Then no process on the machine, an AI agent included, can approve.
+- **Leak guard.** For 24 hours, CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) each agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs a signed-off acknowledgement. It sees only what the agent read through CommitGuard.
+- **Comments are screened for bot commands.** Command lines (`/close`, `.deploy`, `!approve`, also behind quote or list markers), known bot triggers anywhere in the text (`/approve`, `/merge`...) and hidden or look-alike characters are refused; @mentions are defused so nobody is notified.
+- **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored, and stops working after any refused attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself.
 
 Every allow-or-deny decision is plain code, not a model. Proposal text shown to reviewers is written by the agent: read it as untrusted.
 
@@ -28,9 +28,9 @@ Every allow-or-deny decision is plain code, not a model. Proposal text shown to 
 
 CommitGuard protects the path through CommitGuard. They hold when:
 
-1. **CommitGuard is the agent's only way into the tracker.** If the agent also has GitHub's MCP server, the `gh` CLI or a token of its own, it can go around.
-2. **The agent can't read the tracker tokens.** A coding agent with a shell can read a token from its own MCP config. So for Claude Code, Cursor, Copilot and other agents with a shell, run CommitGuard as a [broker](docs/BROKER.md): a container (or another user or machine) holds the tokens, and each agent gets only a CommitGuard key, which can't write to the tracker.
-3. **Approvals come from outside the agent's reach.** Use signed decisions with a Touch ID or security key, or keep the reviewer token off the agent's machine.
+1. **CommitGuard is the agent's only way into the tracker.** If the agent also has GitHub's MCP server, the `gh` CLI, a browser session or a token of its own, it can go around.
+2. **The agent can't reach CommitGuard's secrets or state.** A coding agent with a shell can read a token from its own MCP config, and edit a local database. So for Claude Code, Cursor, Copilot and other agents with a shell, run CommitGuard as a [broker](docs/BROKER.md): a container (or another user or machine) holds the tracker tokens, the database and the `allowed_signers` file, and each agent gets only a CommitGuard key, which can read and comment but can't change issue fields.
+3. **Approvals come from outside the agent's reach.** The reviewer token isn't on the agent's machine, and with signed decisions the agent can't reach your signing key's socket.
 
 The local mode in the quick start is for trying it out and for agents without a shell.
 
@@ -67,15 +67,15 @@ export COMMITGUARD_JIRA_TOKEN=...                # an API token for the agent's 
 commitguard-server
 ```
 
-Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's.
+Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's, and if the agent token's account can't be read (GitHub `/user`, Jira `/myself`), nothing is filed. The agent token must therefore be a user or bot-account token; GitHub App installation tokens aren't supported yet. The reviewer account needs triage access on GitHub, or assignee and label changes are silently dropped (CommitGuard detects this and doesn't record them as approved).
 
-On GitHub, owner is the assignee, status is open/closed plus a `status:` label, and due date is a `due:` label. On Jira, owner is the assignee (Jira Cloud account id), status moves through your workflow's transitions, and due date is the due date. Where your Jira plan has native transition approvals, use them for status too: they hold on every path into Jira, not only CommitGuard's.
+On GitHub, owner is the assignee, status is open/closed plus a `status:` label, and due date is a `due:` label. On Jira, owner is the assignee (Jira Cloud account id), status moves through your workflow's transitions, and due date is the due date. Where your Jira plan has native transition approvals, use them for status too: Jira's workflow enforces them, not only on CommitGuard's path.
 
 ## How approval works
 
 1. **Claim.** The proposal moves from `pending` to `applying` with a conditional update, so only one reviewer can win. A rejected proposal can never ship.
-2. **Check.** Not expired (7 days); not proposed by the reviewer's own account; the issue still matches what the agent saw (fields and a fingerprint of its raw state); and, with signed decisions, a valid signature over the proposal's digest.
-3. **Apply, then record.** Jira status transitions run first, so a workflow that refuses them leaves nothing half done. If a write may have landed but its answer was lost, the proposal stays `applying` and `commitguard reconcile <id>` compares the tracker with the change, including partly applied ones.
+2. **Check.** Not expired (7 days); the agent's account is known and isn't the reviewer's; the issue still matches what the agent saw: the proposed fields plus a fingerprint of state, title, labels and assignees (GitHub) or status, assignee, due date, title and security level (Jira); and, with signed decisions, a valid signature over the proposal's digest. Edits to other parts of the issue, such as the body, don't block approval.
+3. **Apply, verify, then record.** Jira status transitions run first, so a workflow that refuses them leaves nothing half done. After writing, the issue is re-read to confirm the change landed. If a write may have landed but its answer was lost, or didn't take effect, the proposal stays `applying` and `commitguard reconcile <id>` compares the tracker with the change, including partly applied ones.
 
 Every step writes to the audit log, including the text of posted comments.
 
@@ -83,12 +83,14 @@ Every step writes to the audit log, including the text of posted comments.
 
 | | What it controls | Where it's enforced | Human approval | Notes |
 |---|---|---|---|---|
-| [GitHub MCP server](https://github.com/github/github-mcp-server) | Which tools exist (toolsets, single tools, read-only), and content from untrusted authors (lockdown) | In the server | No | Commenting and assigning are separate tools, so you can allow one and not the other. Enable only what you need, alongside CommitGuard or instead of it. |
+| [GitHub MCP server](https://github.com/github/github-mcp-server) | Which tools exist (toolsets, single tools, read-only), and a best-effort filter on content from untrusted authors in public repos (lockdown) | In the server | No | Commenting and assigning are separate tools, so you can allow one and not the other. Enable only what you need, alongside CommitGuard or instead of it. |
 | [GitHub agent automation controls](https://docs.github.com/en/enterprise-cloud@latest/copilot/concepts/agent-capabilities/agent-powered-workflows-and-operations/about-automation-rationale-and-approvals) (public preview) | Labels, fields, issue type, closing and assignees suggested by Copilot automations | GitHub's issue panel | Yes, by confidence level | Private and internal repos, paid Copilot plans. GitHub states that approvals "are a workflow convenience, not a security control." |
 | [GitHub Agentic Workflows safe outputs](https://github.github.com/gh-aw/reference/safe-outputs/) | Per output type and field, with limits | A separate job holds the write token; the agent never sees it | Not by default | The strongest design for agents in GitHub Actions. CommitGuard aims at interactive agents and Jira. |
-| [Atlassian Rovo MCP](https://support.atlassian.com/security-and-access-policies/docs/Configure-Atlassian-Rovo-MCP-server-permission/) | Read, write and search per app | Atlassian | No | Commenting and editing both fall under write. |
-| [Jira native approvals](https://www.atlassian.com/software/jira/guides/agentic-engineering/human-in-the-loop) | Workflow transitions | Jira itself, on every path | Yes | Premium and Enterprise plans; status only. |
-| [mcp-approvals](https://github.com/marklynd/mcp-approvals), [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit), [Permit MCP Gateway](https://docs.permit.io/permit-mcp-gateway/human-in-the-loop) | Whole tool calls | A queue, hook or gateway | Yes | General purpose; not tied to issue fields or tracker state. |
+| [Atlassian Rovo MCP](https://support.atlassian.com/security-and-access-policies/docs/Configure-Atlassian-Rovo-MCP-server-permission/) | Read, write and search per app | Atlassian | No | There's no separate comment permission; Write covers creating and modifying data. |
+| [Jira native approvals](https://www.atlassian.com/software/jira/guides/agentic-engineering/human-in-the-loop) | Workflow transitions | Jira's workflow | Yes | Premium and Enterprise plans; status only. |
+| [mcp-approvals](https://github.com/marklynd/mcp-approvals) | Actions the agent submits | Advisory: the agent must choose to ask | Yes | Its README says it can't stop an agent from skipping the gate. |
+| [Microsoft Agent Governance Toolkit](https://github.com/microsoft/agent-governance-toolkit) | Tool calls, with conditions on arguments | Policy middleware | Yes | General-purpose policy engine; not tied to tracker state. |
+| [Permit MCP Gateway](https://docs.permit.io/permit-mcp-gateway/human-in-the-loop) | Whole tool calls | Gateway | Yes | General purpose. |
 | **CommitGuard** | Owner, due date, status and title on GitHub and Jira; comments by audience | In the server, a separate reviewer process, and optional signatures | Yes; the agent keeps working | Free, MIT, self-hosted. Holds only on its own path (see above). |
 
 ## Prior art and credit
@@ -99,7 +101,7 @@ None of these ideas is new on its own, and CommitGuard borrows openly:
 - **Labelling where data came from and stopping it flowing somewhere more public** is information-flow control: Google DeepMind's [CaMeL](https://arxiv.org/abs/2503.18813), Microsoft's [FIDES](https://devblogs.microsoft.com/agent-framework/fides/), and [Snyk's toxic-flow analysis](https://snyk.io/articles/understanding-toxic-flows-mcp/).
 - **Keeping write credentials away from the agent** is the design of [GitHub Agentic Workflows](https://github.blog/ai-and-ml/generative-ai/under-the-hood-security-architecture-of-github-agentic-workflows/).
 
-What CommitGuard adds is the combination, for interactive agents on GitHub and Jira: field-level proposals the agent files and moves on from, approval checked against the issue's raw state, a leak guard tied to tracker visibility, and approvals that can require a person's fingerprint.
+FIDES's own worked example is an issue-triage agent with confidentiality labels, so the leak guard is an application of that idea, not a new one. What CommitGuard adds is the combination, for interactive agents on GitHub and Jira: field-level proposals the agent files and moves on from, approval checked against the issue's raw state, a leak guard tied to tracker visibility, and approvals that can require a person to confirm each one on a hardware-backed key.
 
 ## Configuration
 
@@ -117,7 +119,8 @@ What CommitGuard adds is the combination, for interactive agents on GitHub and J
 | `COMMITGUARD_COMMENT_TRIGGERS` | none | Extra bot triggers to refuse in comments, comma-separated |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | HTTP listen address. Any other address needs agent keys, or `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` when something in front authenticates every request |
-| `COMMITGUARD_ALLOWED_HOSTS` | `localhost`, `127.0.0.1` | HTTP Host headers answered (DNS-rebinding protection) |
+| `COMMITGUARD_ALLOWED_HOSTS` | `localhost,localhost:*,127.0.0.1,127.0.0.1:*` | HTTP Host headers answered (DNS-rebinding protection). Setting it replaces the default; include ports, or use `name:*` |
+| `REVIEW_HOST`, `REVIEW_PORT`, `REVIEW_ALLOWED_HOSTS` | `127.0.0.1`, `8090`, as above | The review-server's listen address and accepted Host headers |
 | `COMMITGUARD_RUNLOG` | `runs/runlog.jsonl` | Run log path, or `-` for JSON lines on stderr |
 | `COMMITGUARD_METRICS` | `1` | HTTP: `0` turns off `/metrics` |
 | `COMMITGUARD_SEED_DEMO` | `0` | `1` seeds demo issues into an empty database |
@@ -125,6 +128,9 @@ What CommitGuard adds is the combination, for interactive agents on GitHub and J
 ## Known limits
 
 - CommitGuard guards its own path only (see [When the guarantees hold](#when-the-guarantees-hold)).
+- Leak-guard memory lasts 24 hours per agent; content the agent read longer ago, or elsewhere, isn't tracked. It holds by source, not by meaning: a paraphrase of private content is held only if the agent read the source through CommitGuard.
+- A comment can still steer an AI workflow that reads every comment. Screening stops commands, not persuasion.
+- `/healthz`, `/readyz` and `/metrics` answer without an agent key; set `COMMITGUARD_METRICS=0` on exposed hosts.
 - Neither GitHub nor Jira has conditional issue updates: an edit landing between approval's re-check and its write isn't detected.
 - The leak guard sees only what the agent read through CommitGuard, not files, chat tools or other servers. It treats a Jira project (plus security level) as one audience and errs towards holding.
 - A comment can still trigger automation CommitGuard doesn't know about. Review bots and Jira Automation rules that act on comment text, and add their triggers to `COMMITGUARD_COMMENT_TRIGGERS`.
