@@ -68,6 +68,7 @@ skip_covered = true
 line-length = 120
 target-version = "py311"
 src = ["src", "tests"]
+extend-exclude = [".claude"]
 
 [tool.ruff.lint]
 # E/F/W: correctness, I: imports, B: bugbear, S: Bandit security rules (flake8-bandit), UP: modern syntax
