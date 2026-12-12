@@ -206,6 +206,17 @@ def sanitize_search_text(query: str) -> str:
     return " ".join(q.split())[:200]
 
 
+def inert_markdown(body: str, agent_id: str) -> str:
+    """Agent text posted to GitHub as a code block it can't close: GitHub renders nothing
+    inside (no links, images, HTML, mentions, autolinks or reference definitions), so a
+    comment can't carry data out on view, ping anyone, or hide the footer. The fence is
+    longer than any run of backticks in the text, which is what CommonMark requires to
+    close it."""
+    longest = max((len(r) for r in re.findall(r"`+", body)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return f"{fence}text\n{body}\n{fence}\n\n<sub>Posted by agent `{agent_id}` via CommitGuard</sub>"
+
+
 def fingerprint(*parts: Any) -> str:
     """A short hash of the raw tracker state that matters for approval. Normalized fields
     can hide a real change (a closed issue whose status label still says in_progress,
@@ -323,7 +334,7 @@ class GitHubAgentTracker:
         owner, repo, num = parse_issue_id(issue_id)
         self._check_repo(owner, repo)
         res = self._http.request("POST", f"/repos/{owner}/{repo}/issues/{num}/comments",
-                                 {"body": f"{body}\n\n<sub>Posted by agent `{agent_id}` via CommitGuard</sub>"})
+                                 {"body": inert_markdown(body, agent_id)})
         if not res or "id" not in res:
             raise RuntimeError("GitHub did not confirm the comment")
         return {"comment_id": str(res["id"]), "issue_id": f"{owner}/{repo}#{num}", "url": res.get("html_url")}

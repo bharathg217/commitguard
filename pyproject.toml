@@ -36,6 +36,7 @@ dev = [
   "ruff>=0.17,<0.18",
   "mypy>=2.3,<2.5",
   "types-PyYAML",
+  "cmarkgfm>=2024.1",  # GitHub's markdown parser: tests prove agent comments render inert
 ]
 
 [project.scripts]

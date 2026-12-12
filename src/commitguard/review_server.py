@@ -32,7 +32,7 @@ from .review import ReviewerClient, proposal_digest, rotate_nonce, verify_decisi
 from .store import connect
 
 LIST_WINDOW_SECONDS = 300
-DECISIONS_PER_MINUTE = 30
+SIGNATURE_CHECKS_AT_ONCE = 4  # ssh-keygen runs at a time; unsigned requests never start one
 MAX_BODY = 16 * 1024
 
 
@@ -60,7 +60,13 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         raise SystemExit("review-server needs COMMITGUARD_APPROVAL_SIGNERS (an ssh allowed_signers file): "
                          "signatures are its only authentication")
 
-    attempts: dict[str, list[float]] = {}
+    checks = asyncio.Semaphore(SIGNATURE_CHECKS_AT_ONCE)
+
+    async def checked(fn, *args):
+        """Run a signature check off the event loop, a few at a time. Requests are never
+        refused for volume: a valid signature always gets checked, just possibly later."""
+        async with checks:
+            return await asyncio.to_thread(fn, *args)
     hosts = allowed_hosts or [h.strip() for h in os.environ.get("REVIEW_ALLOWED_HOSTS", DEFAULT_REVIEW_HOSTS)
                               .split(",") if h.strip()]
 
@@ -126,16 +132,10 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
             return await respond(send, 200, {"ok": True})
         if method == "GET" and path == "/proposals":
             rows = lister().pending()
-            if signed_listing(headers):
+            if headers.get("x-commitguard-signature") and await checked(signed_listing, headers):
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
         if method == "POST" and path == "/decisions":
-            client_addr = (scope.get("client") or ("?", 0))[0]
-            stamp = time.monotonic()
-            recent = [t for t in attempts.get(client_addr, []) if stamp - t < 60]
-            if len(recent) >= DECISIONS_PER_MINUTE:
-                return await respond(send, 429, {"error": "too many decisions; wait a minute"})
-            attempts[client_addr] = recent + [stamp]
             try:
                 data = json.loads(await read_body(receive) or b"{}")
                 if not isinstance(data, dict):
@@ -147,7 +147,10 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                     return await respond(send, 400, {"error": "decision must be approve or reject"})
                 # Check the signature against the stored proposal first, with no tracker: anonymous
                 # or forged requests never spend the reviewer token's API quota.
-                pre_check(pid, "approve+leak" if decision == "approve" and allow_leak else decision, signature)
+                if "BEGIN SSH SIGNATURE" not in signature:  # costs nothing to refuse, so nothing to limit
+                    raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
+                await checked(pre_check, pid, "approve+leak" if decision == "approve" and allow_leak else decision,
+                              signature)
 
                 def decide() -> dict:
                     reviewer = client()

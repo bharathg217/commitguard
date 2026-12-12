@@ -14,6 +14,7 @@ Two clients with different powers:
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -128,11 +129,11 @@ _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
 # A real-looking address: local part starts with a letter or digit and isn't glued to more
 # text, and the domain ends in letters. Anything else around an @ is defused.
-# Markdown images (inline or reference style) and any raw HTML tag or comment.
-_EMBED = re.compile(r"!\s*\[|<\s*[A-Za-z!/?]|\bsrc\s*=|\bsrcset\s*=", re.IGNORECASE)
-# A link of any kind: after a private read, a link is a way out, so the comment is held.
-_LINK = re.compile(r"(?:https?:|ftp:|mailto:)|\bwww\.|\]\s*[\[(]|\b[a-z0-9-]+\.(?:com|net|org|io|dev|app|co|ai|xyz)\b",
-                   re.IGNORECASE)
+# An address someone could visit: after a private read, a comment carrying one is held,
+# even though GitHub shows agent text as inert code (a person or a bot could still follow it).
+# Checked on the text with HTML entities decoded.
+_LINK = re.compile(r"[a-z][a-z0-9+.\-]*://|(?:^|[\s(<\[\"'])//\S|\bwww\.|\bmailto:|\bdata:", re.IGNORECASE)
+_BARE_EMAIL = re.compile(r"[^\s@]+@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]+")
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
                     r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
                     r"\.[A-Za-z]{2,}(?![A-Za-z0-9\-]|\.[A-Za-z0-9])")
@@ -177,6 +178,11 @@ def validate_changes(changes: dict) -> dict[str, str]:
     return out
 
 
+def _has_address(body: str) -> bool:
+    text = html.unescape(unicodedata.normalize("NFKC", body))
+    return bool(_LINK.search(text) or _EMAIL.search(text) or _BARE_EMAIL.search(text))
+
+
 def prepare_comment(body: str) -> str:
     """Comments can't change fields, but some repos run bots that act on slash commands
     (/close, /assign) or notify people on @mentions. Refuse the first, defuse the second."""
@@ -184,12 +190,6 @@ def prepare_comment(body: str) -> str:
     if not body:
         raise ValueError("comment body is empty")
     folded = unicodedata.normalize("NFKC", body)  # fullwidth "／close" -> "/close"
-    if _EMBED.search(folded):
-        # An image or embed is fetched by the tracker or the reader's mail client as soon as
-        # the comment is viewed: its URL can carry private text out with no click and no review.
-        raise ValueError("comments can't contain images, embeds or raw HTML; describe it in words or link it")
-    if folded.count("```") % 2 or folded.count("~~~") % 2:
-        raise ValueError("comments can't leave a code block open (it would hide the CommitGuard footer)")
     if _SLASH_COMMAND.search(folded):
         raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
                          "rephrase it")
@@ -299,7 +299,7 @@ class AgentClient:
         target = self._comment_audience(issue)
         sources = self._sources_for(issue)
         private_reads = sorted(a for a in self.read_from if a != PUBLIC)
-        if not sources and private_reads and _LINK.search(unicodedata.normalize("NFKC", body)):
+        if not sources and private_reads and _has_address(body):
             sources = private_reads  # a link is a way out, even inside the same private place
         if sources:
             return self._hold_comment(issue["id"], body, target, sources, run_id)

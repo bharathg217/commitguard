@@ -129,7 +129,7 @@ def test_held_comment_is_posted_only_after_a_human_approves(tmp_path):
                        GitHubReviewerTracker("rt", ["acme/app", "acme/secret"], http_cls=FakeGH), "x")
     r.approve(r.pending()[0]["id"])
     [(_, path, body)] = posts()
-    assert path == "/repos/acme/app/issues/1/comments" and body["body"].startswith("release notes")
+    assert path == "/repos/acme/app/issues/1/comments" and body["body"].startswith("```text\nrelease notes")
     assert "approved by bharath" in body["body"]
 
 
