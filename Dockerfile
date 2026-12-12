@@ -40,6 +40,7 @@ ARG SECURITY_REFRESH=unset
 RUN echo "Debian security updates, refresh ${SECURITY_REFRESH}" \
     && apt-get update \
     && apt-get upgrade -y --no-install-recommends \
+    && apt-get install -y --no-install-recommends openssh-client \
     && apt-get clean && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --uid 10001 --shell /usr/sbin/nologin app && mkdir -p /data && chown app:app /data
 # Install the locked dependencies and the wheel, then remove pip itself: it isn't needed at runtime,

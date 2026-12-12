@@ -7,9 +7,14 @@ audited together: if applying to the tracker fails, the proposal stays pending.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
+import shutil
 import sqlite3
+import subprocess  # noqa: S404 - runs ssh-keygen with fixed argument lists, never a shell
+import tempfile
 from typing import Any
 
 from .store import audit, now
@@ -28,6 +33,72 @@ REVIEWER_ALLOW = AGENT_ALLOW + [
     ("PATCH", re.compile(rf"/repos/{_NAME}/{_NAME}/issues/[0-9]+", re.ASCII)),
     ("GET", re.compile(r"/user")),
 ]
+
+
+# --------------------------------------------------------------------------- signed decisions
+# With COMMITGUARD_APPROVAL_SIGNERS set (an ssh allowed_signers file), every approve or
+# reject must carry an SSH signature over the proposal's digest from a listed key. Use a key
+# that needs a human for every signature (a macOS Secure Enclave key with "Requires
+# Authentication" via Secretive, or a FIDO2 security key): then no process on the machine,
+# an AI agent included, can approve, even with the reviewer's files and tokens.
+SIGNATURE_NAMESPACE = "commitguard"
+
+
+def proposal_digest(row: Any) -> str:
+    """sha256 over everything the reviewer is deciding on. Any change to the proposal
+    after it was shown (or signed) gives a different digest."""
+    fields = {k: row[k] for k in ("id", "issue_id", "agent_id", "agent_principal", "changes", "before",
+                                  "rationale", "evidence", "created_at", "expires_at")}
+    return hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+
+
+def decision_message(decision: str, proposal_id: str, digest: str) -> bytes:
+    return f"commitguard-decision:v1:{decision}:{proposal_id}:{digest}".encode()
+
+
+def _ssh_keygen() -> str:
+    path = shutil.which("ssh-keygen")
+    if not path:
+        raise PermissionError("signed approvals need ssh-keygen (OpenSSH) installed")
+    return path
+
+
+def sign_decision(decision: str, proposal_id: str, digest: str, key_path: str) -> str:
+    """Sign with the reviewer's key (an agent-held key is fine: pass its .pub file).
+    A Touch ID or security-key prompt appears here."""
+    with tempfile.TemporaryDirectory() as d:
+        msg = os.path.join(d, "decision")
+        with open(msg, "wb") as f:
+            f.write(decision_message(decision, proposal_id, digest))
+        done = subprocess.run([_ssh_keygen(), "-Y", "sign", "-n", SIGNATURE_NAMESPACE, "-f", key_path, msg],  # noqa: S603
+                              capture_output=True, text=True, timeout=120)
+        if done.returncode != 0:
+            raise PermissionError(f"signing failed: {done.stderr.strip()[:200]}")
+        with open(msg + ".sig", encoding="ascii") as f:
+            return f.read()
+
+
+def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
+    """Return the signer's name from allowed_signers, or raise PermissionError."""
+    if not signature or "BEGIN SSH SIGNATURE" not in signature or len(signature) > 8000:
+        raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
+    message = decision_message(decision, proposal_id, digest)
+    keygen = _ssh_keygen()
+    with tempfile.TemporaryDirectory() as d:
+        sig = os.path.join(d, "decision.sig")
+        with open(sig, "w", encoding="ascii") as f:
+            f.write(signature)
+        found = subprocess.run([keygen, "-Y", "find-principals", "-f", signers_file, "-s", sig],  # noqa: S603
+                               capture_output=True, text=True, timeout=20)
+        names = [n for n in found.stdout.split() if n]
+        if found.returncode != 0 or len(names) != 1:
+            raise PermissionError("the signature is not from a key in the allowed signers file")
+        checked = subprocess.run([keygen, "-Y", "verify", "-f", signers_file, "-I", names[0],  # noqa: S603
+                                  "-n", SIGNATURE_NAMESPACE, "-s", sig],
+                                 input=message, capture_output=True, timeout=20)
+        if checked.returncode != 0:
+            raise PermissionError("the signature does not match this decision on this proposal")
+    return names[0]
 
 
 class SqliteReviewerTracker(SqliteAgentTracker):
@@ -110,6 +181,8 @@ class ReviewerClient:
         verified = tracker.identity() if hasattr(tracker, "identity") else None
         if verified:
             name = verified
+        if not name and os.environ.get("COMMITGUARD_APPROVAL_SIGNERS"):
+            name = "awaiting signature"  # each decision's signature names the human
         if not name or name.casefold().startswith("agent:"):
             raise PermissionError("a named human reviewer is required")
         self._conn = conn
@@ -119,11 +192,25 @@ class ReviewerClient:
         fn = getattr(tracker, "principal", None)
         found = fn() if fn else None
         self.principals = {p for p in (found or "").split(",") if p}
+        self.signers = os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
+
+    def digest(self, proposal_id: str) -> str:
+        row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"proposal {proposal_id} not found")
+        return proposal_digest(row)
+
+    def _check_signature(self, row: Any, decision: str, signature: str | None) -> None:
+        if not self.signers:
+            return
+        signer = verify_decision(self.signers, decision, row["id"], proposal_digest(row), signature or "")
+        self.reviewer, self.verified = f"{signer} (signed)", True
 
     def pending(self) -> list[dict]:
         self.expire_stale()
-        rows = [dict(r) for r in self._conn.execute(
-            "SELECT * FROM proposals WHERE state IN ('pending', 'applying') ORDER BY created_at")]
+        raw = list(self._conn.execute(
+            "SELECT * FROM proposals WHERE state IN ('pending', 'applying') ORDER BY created_at"))
+        rows = [dict(r, digest=proposal_digest(r)) for r in raw]
         for r in rows:
             for k in ("changes", "before", "evidence"):
                 r[k] = json.loads(r[k])
@@ -158,9 +245,17 @@ class ReviewerClient:
                 (proposal_id,))
             audit(self._conn, self.reviewer, "approve_aborted", {"proposal": proposal_id, "reason": reason})
 
-    def approve(self, proposal_id: str, allow_leak: bool = False) -> dict:
+    def approve(self, proposal_id: str, allow_leak: bool = False, signature: str | None = None) -> dict:
         self.expire_stale()
+        if self.signers:  # verify before claiming, against the proposal exactly as stored
+            pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+            if pre is None:
+                raise LookupError(f"proposal {proposal_id} not found")
+            self._check_signature(pre, "approve", signature)
         row = self._claim(proposal_id, "applying")
+        if self.signers and proposal_digest(row) != proposal_digest(pre):
+            self._release(proposal_id, "proposal changed after signing")
+            raise PermissionError("the proposal changed after it was signed")
         agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
         if row["agent_id"].casefold() == self.reviewer.casefold() or agent_principals & self.principals:
             self._release(proposal_id, "self-approval")
@@ -224,7 +319,12 @@ class ReviewerClient:
               {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes,
                "verified_reviewer": self.verified})
 
-    def reject(self, proposal_id: str, reason: str = "") -> dict:
+    def reject(self, proposal_id: str, reason: str = "", signature: str | None = None) -> dict:
+        if self.signers:
+            pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+            if pre is None:
+                raise LookupError(f"proposal {proposal_id} not found")
+            self._check_signature(pre, "reject", signature)
         row = self._claim(proposal_id, "rejected")
         with self._conn:
             self._conn.execute("UPDATE proposals SET decided_at = ? WHERE id = ?", (now(), proposal_id))

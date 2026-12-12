@@ -42,6 +42,10 @@ def main() -> None:
         s.add_argument("--reviewer", default=os.environ.get("USER") or os.environ.get("USERNAME", ""))
         if name == "reject":
             s.add_argument("--reason", default="")
+        if name in ("approve", "reject"):
+            s.add_argument("--sign-with", metavar="KEY",
+                           help="SSH key (or its .pub, for a key held by an agent such as Secretive) to sign "
+                                "the decision; required when COMMITGUARD_APPROVAL_SIGNERS is set")
         if name == "approve":
             s.add_argument("--allow-leak", action="store_true",
                            help="approve a title written after the agent read somewhere more private")
@@ -86,8 +90,14 @@ def main() -> None:
         return
     try:
         reviewer = ReviewerClient(conn, reviewer_tracker(), args.reviewer)
-        action = {"approve": lambda: reviewer.approve(args.proposal_id, allow_leak=args.allow_leak),
-                  "reject": lambda: reviewer.reject(args.proposal_id, args.reason),
+        signature = None
+        if getattr(args, "sign_with", None):
+            from .review import sign_decision
+            signature = sign_decision(args.cmd, args.proposal_id, reviewer.digest(args.proposal_id),
+                                      os.path.expanduser(args.sign_with))
+        action = {"approve": lambda: reviewer.approve(args.proposal_id, allow_leak=args.allow_leak,
+                                                      signature=signature),
+                  "reject": lambda: reviewer.reject(args.proposal_id, args.reason, signature=signature),
                   "reconcile": lambda: reviewer.reconcile(args.proposal_id)}[args.cmd]
         result = action()
     except (ValueError, PermissionError, LookupError) as exc:

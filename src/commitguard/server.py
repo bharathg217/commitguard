@@ -107,7 +107,10 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
         agent: its own identity in proposals and the audit log, and its own leak memory."""
         name = agent_id
         if keys:
-            headers = (ctx.headers if ctx is not None else None) or {}
+            try:
+                headers = (ctx.headers if ctx is not None else None) or {}
+            except Exception:  # no HTTP request behind this call (e.g. stdio, in-process): no key
+                headers = {}
             found = agent_for_key(keys, headers.get("authorization") or headers.get("Authorization"))
             if found is None:
                 raise PermissionError("a valid agent key is required (Authorization: Bearer <key>)")

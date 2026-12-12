@@ -244,3 +244,59 @@ def test_comment_bodies_are_kept_in_the_audit(tmp_path):
     AgentClient(conn, SqliteAgentTracker(conn), "bot").comment("ENG-101", "status: fixed", "r1")
     [detail] = [r[0] for r in conn.execute("SELECT detail FROM audit WHERE action = 'comment'")]
     assert '"body": "status: fixed"' in detail
+
+
+# --- agent keys, in process --------------------------------------------------------------
+def test_tool_calls_without_a_key_are_refused_and_logged(tmp_path):
+    import asyncio
+    import hashlib
+    import json
+
+    from commitguard.runlog import RunLog
+    from commitguard.server import build_server
+    log_path = tmp_path / "run.jsonl"
+    keys = {hashlib.sha256(b"cgk_x").hexdigest(): "ci-bot"}
+    server = build_server(str(tmp_path / "q.db"), "default", runlog=RunLog(str(log_path)), agent_keys=keys)
+    with pytest.raises(Exception):  # the SDK wraps the refusal; the run log has the reason
+        asyncio.run(server.call_tool("search_issues", {"query": "x"}))
+    lines = [json.loads(l) for l in log_path.read_text().splitlines()]
+    assert any(l.get("outcome") == "unauthenticated" and "agent key" in l["error"] for l in lines)
+
+
+def test_http_door_refuses_without_a_key(tmp_path):
+    import asyncio
+    import hashlib
+
+    import httpx2
+
+    from commitguard.server import build_server, http_app
+    keys = {hashlib.sha256(b"cgk_x").hexdigest(): "ci-bot"}
+    server = build_server(str(tmp_path / "q.db"), "default", agent_keys=keys)
+    app = http_app(server, str(tmp_path / "q.db"), ["testserver"], agent_keys=keys)
+
+    async def go():
+        async with httpx2.AsyncClient(transport=httpx2.ASGITransport(app=app), base_url="http://testserver") as c:
+            no = await c.post("/mcp", json={})
+            wrong = await c.post("/mcp", json={}, headers={"Authorization": "Bearer cgk_y"})
+            health = await c.get("/healthz")
+            return no.status_code, wrong.status_code, health.status_code
+
+    assert asyncio.run(go()) == (401, 401, 200)
+
+
+def test_routed_principal_and_failed_identity_lookup(tmp_path):
+    from commitguard.jira import JiraAgentTracker, RoutedAgentTracker
+    from commitguard.trackers import GitHubAgentTracker
+    from test_jira_backend import BASE, FakeJira
+    from test_leak_guard import FakeGH
+    gh = GitHubAgentTracker("t", ["acme/app"], http_cls=FakeGH)
+    jira = JiraAgentTracker(BASE, "bot@acme.dev", "t", ["ENG"], http_cls=FakeJira)
+    assert RoutedAgentTracker(github=gh, jira=jira).principal() == "github:agent-bot,jira:bot-1"
+
+    class NoUser(FakeGH):
+        def request(self, method, path, body=None):
+            if path == "/user":
+                raise RuntimeError("GitHub API 500")
+            return super().request(method, path, body)
+
+    assert GitHubAgentTracker("t", ["acme/app"], http_cls=NoUser).principal() is None
