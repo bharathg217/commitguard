@@ -105,3 +105,21 @@ def test_unknown_proposal(db):
     seed(conn)
     with pytest.raises(LookupError):
         ReviewerClient(conn, SqliteReviewerTracker(conn), "priya").reject("p_nope")
+
+
+def test_cli_refusals_are_one_clear_line_not_a_traceback(monkeypatch, capsys, db):
+    run(monkeypatch, capsys, db, "seed")
+    pid = propose(db, {"status": "done"})
+    conn = connect(db)
+    conn.execute("UPDATE issues SET status = 'blocked' WHERE id = 'ENG-101'")
+    conn.commit()
+    monkeypatch.setattr(sys, "argv", ["commitguard", "--db", str(db), "approve", pid, "--reviewer", "priya"])
+    with pytest.raises(SystemExit) as exit_info:
+        cli.main()
+    err = capsys.readouterr().err
+    assert exit_info.value.code == 1
+    assert err.startswith("refused: issue changed since this was proposed") and "Traceback" not in err
+    monkeypatch.setattr(sys, "argv", ["commitguard", "--db", str(db), "approve", "p_nope", "--reviewer", "priya"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert capsys.readouterr().err.startswith("refused: ")

@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 
 from .demo import DEMO_ISSUES, seed
 from .review import GitHubReviewerTracker, ReviewerClient, SqliteReviewerTracker
@@ -50,11 +51,16 @@ def main() -> None:
         rows = ReviewerClient(conn, SqliteReviewerTracker(conn), "viewer").pending()
         print(json.dumps(rows, indent=2) if rows else "No pending proposals.")
         return
-    reviewer = ReviewerClient(conn, reviewer_tracker(), args.reviewer)
-    action = {"approve": lambda: reviewer.approve(args.proposal_id),
-              "reject": lambda: reviewer.reject(args.proposal_id, args.reason),
-              "reconcile": lambda: reviewer.reconcile(args.proposal_id)}[args.cmd]
-    result = action()
+    try:
+        reviewer = ReviewerClient(conn, reviewer_tracker(), args.reviewer)
+        action = {"approve": lambda: reviewer.approve(args.proposal_id),
+                  "reject": lambda: reviewer.reject(args.proposal_id, args.reason),
+                  "reconcile": lambda: reviewer.reconcile(args.proposal_id)}[args.cmd]
+        result = action()
+    except (ValueError, PermissionError, LookupError) as exc:
+        # A refusal is the guarantee working, not a crash: say why, in one line, and exit non-zero.
+        print(f"refused: {exc}", file=sys.stderr)
+        raise SystemExit(1) from None
     print(json.dumps(result, indent=2))
 
 
