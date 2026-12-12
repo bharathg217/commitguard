@@ -28,10 +28,11 @@ import os
 import time
 from typing import Any
 
-from .review import ReviewerClient, proposal_digest, verify_decision, verify_signed
+from .review import ReviewerClient, proposal_digest, rotate_nonce, verify_decision, verify_signed
 from .store import connect
 
 LIST_WINDOW_SECONDS = 300
+DECISIONS_PER_MINUTE = 30
 MAX_BODY = 16 * 1024
 
 
@@ -59,6 +60,7 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
         raise SystemExit("review-server needs COMMITGUARD_APPROVAL_SIGNERS (an ssh allowed_signers file): "
                          "signatures are its only authentication")
 
+    attempts: dict[str, list[float]] = {}
     hosts = allowed_hosts or [h.strip() for h in os.environ.get("REVIEW_ALLOWED_HOSTS", DEFAULT_REVIEW_HOSTS)
                               .split(",") if h.strip()]
 
@@ -128,6 +130,12 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
         if method == "POST" and path == "/decisions":
+            client_addr = (scope.get("client") or ("?", 0))[0]
+            stamp = time.monotonic()
+            recent = [t for t in attempts.get(client_addr, []) if stamp - t < 60]
+            if len(recent) >= DECISIONS_PER_MINUTE:
+                return await respond(send, 429, {"error": "too many decisions; wait a minute"})
+            attempts[client_addr] = recent + [stamp]
             try:
                 data = json.loads(await read_body(receive) or b"{}")
                 if not isinstance(data, dict):
@@ -148,7 +156,16 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
                     return reviewer.reject(pid, str(data.get("reason", ""))[:500], signature=signature)
 
                 # Tracker calls can wait on rate limits: keep them off the event loop.
-                result = await asyncio.to_thread(decide)
+                try:
+                    result = await asyncio.to_thread(decide)
+                except Exception:
+                    # A valid signature was presented and the decision still failed: retire it.
+                    conn = connect(db_path)
+                    try:
+                        rotate_nonce(conn, pid)
+                    finally:
+                        conn.close()
+                    raise
                 return await respond(send, 200, result)
             except PermissionError as exc:
                 return await respond(send, 403, {"error": str(exc)})

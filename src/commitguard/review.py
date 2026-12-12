@@ -46,6 +46,14 @@ REVIEWER_ALLOW = AGENT_ALLOW + [
 SIGNATURE_NAMESPACE = "commitguard"
 
 
+def rotate_nonce(conn: sqlite3.Connection, proposal_id: str) -> None:
+    """After a signed decision fails for any reason, retire its signature: a new nonce
+    changes the digest, so the same signature can't be tried again later."""
+    with conn:
+        conn.execute("UPDATE proposals SET decision_nonce = ? WHERE id = ? AND state = 'pending'",
+                     (uuid.uuid4().hex, proposal_id))
+
+
 def proposal_digest(row: Any) -> str:
     """sha256 over everything the reviewer is deciding on. Any change to the proposal
     after it was shown (or signed) gives a different digest."""

@@ -65,7 +65,7 @@ Give the agent's MCP client the server URL and its key (see [CLIENTS.md](CLIENTS
 claude mcp add --transport http commitguard http://127.0.0.1:8080/mcp --header "Authorization: Bearer <key>"
 ```
 
-From a dev container, the broker must listen where the container can reach it: on Docker Desktop, `host.docker.internal`; on Linux Docker Engine, bind the broker to the Docker bridge address (often 172.17.0.1) rather than 127.0.0.1. Then set `COMMITGUARD_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,host.docker.internal:*` (setting it replaces the default, and entries need a port or `:*`).
+From a dev container, the broker must listen where the container can reach it: on Docker Desktop, `host.docker.internal`; on Linux Docker Engine, bind the broker to the Docker bridge address (often 172.17.0.1) rather than 127.0.0.1. Then set `COMMITGUARD_ALLOWED_HOSTS=localhost:*,127.0.0.1:*,host.docker.internal:*` (add `172.17.0.1:*`, or whatever address you bound, on Linux) (setting it replaces the default, and entries need a port or `:*`).
 
 ## 5. Review
 
@@ -75,6 +75,6 @@ commitguard approve p_123 --remote http://127.0.0.1:8090 --sign-with ~/path/to/k
 commitguard reject  p_456 --remote http://127.0.0.1:8090 --sign-with ~/path/to/key.pub --reason "not done"
 ```
 
-Without a signature the review-server shows only ids, issues, agents, field names, states and digests: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored. It expires after 15 minutes, and can't be reused for another proposal or the other decision, after the proposal changes, or after any refused attempt. A signed listing request is valid for 5 minutes.
+Without a signature the review-server shows only ids, issues, agents, field names, states, expiry times, digests and whether a leak sign-off is needed: held comment text and new titles stay hidden, and decisions are refused. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored. It expires after 15 minutes, and can't be reused for another proposal or the other decision, after the proposal changes, or after any failed attempt. A signed listing request is valid for 5 minutes, and anyone who captures it can reuse it within that time. Decision attempts are limited to 30 a minute per address.
 
 Approving from GitHub or Jira itself (reply on the issue, verified by a workflow holding the reviewer token) is on the roadmap. It will use the same signatures, because a plain comment can be posted by anything holding your GitHub login.

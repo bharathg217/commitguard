@@ -128,6 +128,11 @@ _DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", re.ASCII)
 _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
 # A real-looking address: local part starts with a letter or digit and isn't glued to more
 # text, and the domain ends in letters. Anything else around an @ is defused.
+# Markdown images (inline or reference style) and any raw HTML tag or comment.
+_EMBED = re.compile(r"!\s*\[|<\s*[A-Za-z!/?]|\bsrc\s*=|\bsrcset\s*=", re.IGNORECASE)
+# A link of any kind: after a private read, a link is a way out, so the comment is held.
+_LINK = re.compile(r"(?:https?:|ftp:|mailto:)|\bwww\.|\]\s*[\[(]|\b[a-z0-9-]+\.(?:com|net|org|io|dev|app|co|ai|xyz)\b",
+                   re.IGNORECASE)
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
                     r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
                     r"\.[A-Za-z]{2,}(?![A-Za-z0-9\-]|\.[A-Za-z0-9])")
@@ -179,6 +184,12 @@ def prepare_comment(body: str) -> str:
     if not body:
         raise ValueError("comment body is empty")
     folded = unicodedata.normalize("NFKC", body)  # fullwidth "／close" -> "/close"
+    if _EMBED.search(folded):
+        # An image or embed is fetched by the tracker or the reader's mail client as soon as
+        # the comment is viewed: its URL can carry private text out with no click and no review.
+        raise ValueError("comments can't contain images, embeds or raw HTML; describe it in words or link it")
+    if folded.count("```") % 2 or folded.count("~~~") % 2:
+        raise ValueError("comments can't leave a code block open (it would hide the CommitGuard footer)")
     if _SLASH_COMMAND.search(folded):
         raise ValueError("comments can't contain lines starting with a slash or dot command (e.g. /close); "
                          "rephrase it")
@@ -287,6 +298,9 @@ class AgentClient:
         issue = self._require(issue_id)
         target = self._comment_audience(issue)
         sources = self._sources_for(issue)
+        private_reads = sorted(a for a in self.read_from if a != PUBLIC)
+        if not sources and private_reads and _LINK.search(unicodedata.normalize("NFKC", body)):
+            sources = private_reads  # a link is a way out, even inside the same private place
         if sources:
             return self._hold_comment(issue["id"], body, target, sources, run_id)
         result = self._tracker.comment(issue["id"], body, self.agent_id)
@@ -340,8 +354,8 @@ class AgentClient:
     def _check_caps(self, key: str) -> None:
         def count(where: str, *args: str) -> int:
             return self._conn.execute(
-                f"SELECT COUNT(*) FROM proposals WHERE state IN ('pending', 'applying') AND {where}",  # noqa: S608
-                args).fetchone()[0]
+                "SELECT COUNT(*) FROM proposals WHERE state IN ('pending', 'applying')"  # noqa: S608
+                f" AND (expires_at IS NULL OR expires_at >= ?) AND {where}", (now(), *args)).fetchone()[0]
         if count("issue_id = ? AND agent_id = ?", key, self.agent_id) >= MAX_PENDING_PER_AGENT_ISSUE:
             raise ValueError(f"you already have {MAX_PENDING_PER_AGENT_ISSUE} pending proposals on {key}; "
                              "wait for review")
