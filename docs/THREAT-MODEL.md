@@ -2,7 +2,7 @@
 
 ## What CommitGuard protects
 
-- **Commitments on issues:** owner, due date, status and title on GitHub Issues and Jira Cloud.
+- **Commitments on issues:** owner, due date, status and title on GitHub Issues (github.com, GHE.com, GitHub Enterprise Server) and Jira (Cloud and Data Center).
 - **Private tracker content:** issues and comments in private repositories, Jira projects, Jira security levels and restricted comments, against being posted somewhere more public by an agent.
 - **People and automation watching the tracker:** against being pinged or triggered by agent comments (mentions, slash and dot commands, known bot triggers).
 
@@ -12,7 +12,7 @@
 2. **The agent itself, when steered or faulty:** it can call any CommitGuard tool with any arguments, as often as it likes.
 3. **On a developer machine, anything running as the developer:** an agent with a shell can read files, environment variables and credentials the developer can.
 
-Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a malicious reviewer, and attackers with write access to CommitGuard's own code or configuration.
+Out of scope: a compromised GitHub or Atlassian (or a compromised GitHub Enterprise Server or Jira Data Center, and whoever administers it), a compromised broker host, a malicious reviewer, and attackers with write access to CommitGuard's own code or configuration.
 
 ## Boundaries and what enforces them
 
@@ -24,8 +24,10 @@ Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a ma
 | One account approves its own agent's change only with a person | Allowed only for a signed decision whose FIDO2 signature has the user-presence flag set (proof carried in the signature), or whose key fingerprint is in `COMMITGUARD_TOUCH_KEYS` (the operator's declaration). Plain key files refused, and so is a passkey confirmation on its own (a software passkey can report user verification with no one present). Audited with the reason and key fingerprint | Broker deployment: the agent can't read the shared account's tokens, `allowed_signers` or `COMMITGUARD_TOUCH_KEYS`. A declared key really needs a person per signature |
 | A batch approves only what was signed | The signed message lists every proposal id with its digest; each proposal is then claimed on that digest and nonce and passes every single-approval check. Leak-flagged proposals refused in a batch; refused proposals get a new nonce; at most 50 per batch. SSH signatures only: a review-server without `allowed_signers` refuses batches | As for single decisions |
 | Approval matches what was reviewed | Before-values plus a fingerprint of the raw issue state; a digest of the whole proposal under each signature | Up to the re-check-to-write window: neither tracker has conditional issue updates |
-| Private content stays put | Leak guard: per-agent memory (24 h, in the database) of private places read; comments to more public places held; titles after private reads need a signed-off acknowledgement; held text is never echoed back to the agent | Content was read through CommitGuard, within the last 24 hours |
-| Comments don't act or carry data out | GitHub: agent text posted inside a code block it can't close (tested with GitHub's parser, cmark-gfm; backtick runs of 64 or more refused), so nothing in it renders or loads; Jira: an ADF code block. Command lines, known triggers and invisible characters refused for bots reading raw text. After a private read, comments with web addresses, `//` links, `mailto:`, `data:` or email addresses are held | The automation's trigger is a known pattern, or added to `COMMITGUARD_COMMENT_TRIGGERS` |
+| Approval lands on the tracker the proposal was filed on | Account names carry the host for GitHub Enterprise Server and GHE.com (`github@HOST#login`) and the site for Jira Data Center (`jira@SITE#key`); approval is refused when the reviewer's accounts are on a different host or site from the agent's for that kind of issue | For Jira Cloud, account ids are the same on every Atlassian site, so two Cloud sites can't be told apart: configure one `COMMITGUARD_JIRA_URL` for both sides |
+| Tokens go only to the configured tracker | `COMMITGUARD_GITHUB_API_URL` accepts only `https://api.github.com`, `https://api.SUBDOMAIN.ghe.com` and `https://HOST[:PORT]/api/v3`; Jira Data Center URLs only https with a DNS host and an optional context path. Credentials, queries, fragments, escapes, IP literals and other paths are refused at start-up; redirects are never followed | The operator sets the right host |
+| Private content stays put | Leak guard: per-agent memory (24 h, in the database) of private places read; comments to more public places held; titles after private reads need a signed-off acknowledgement; held text is never echoed back to the agent. Audiences name the host or site (`github:github.com/acme/app`, `github:ghes.corp/acme/app`, `jira:jira.corp/jira/ENG`), and a "public" repository on GitHub Enterprise Server or GHE.com is the whole instance's audience, never public | Content was read through CommitGuard, within the last 24 hours |
+| Comments don't act or carry data out | GitHub: agent text posted inside a code block it can't close (tested with GitHub's parser, cmark-gfm; backtick runs of 64 or more refused), so nothing in it renders or loads; Jira Cloud: an ADF code block; Jira Data Center: a `{noformat}` block, with `{noformat` (any case or spacing) and `[~` mentions refused, because Jira has parsed mentions inside `{noformat}` (JRASERVER-28146). Command lines, known triggers and invisible characters refused for bots reading raw text. After a private read, comments with web addresses, `//` links, `mailto:`, `data:` or email addresses are held | The automation's trigger is a known pattern, or added to `COMMITGUARD_COMMENT_TRIGGERS` |
 | The queue stays usable | Caps per agent per issue, per agent and per issue; 7-day expiry; claims released on failure | n/a |
 
 ## Known gaps
@@ -46,6 +48,9 @@ Out of scope: a compromised GitHub or Atlassian, a compromised broker host, a ma
 - **Bare domains:** a bare domain name in agent text ("example.com/x") isn't detected by the link hold. It renders as inert code on GitHub, but notification emails carry the raw text and some mail clients turn bare domains into links.
 - **Small free-text fields:** an owner value is a short username, not checked by the leak guard; GitHub drops assignees who aren't collaborators.
 - **Unauthenticated health endpoints:** `/healthz`, `/readyz` and `/metrics` answer without a key; metrics show call counts by outcome.
+
+- **Self-hosted trackers untested live:** GitHub Enterprise Server, GHE.com and Jira Data Center support is tested against fakes built from the vendors' API documentation, not against live servers. The inert-comment guarantees there rest on those products rendering a Markdown code block and a wiki `{noformat}` block as their documentation says.
+- **Jira Service Management Data Center:** internal comments can't be told from public ones in the comment list, so reading any comment on a service-management project (or one whose type Jira doesn't report) counts as reading a restricted comment, and comments there count as visible to customers.
 
 ## How it's tested
 
