@@ -1,0 +1,69 @@
+name: tag-release
+
+# Merging a pull request that changes the version in pyproject.toml releases it. No one has to tag
+# by hand. This workflow:
+#   1. reads the version on main and does nothing if tag v<version> already exists;
+#   2. checks that src/commitguard/__init__.py agrees, and that the version moved forward;
+#   3. creates tag v<version> on the merged commit;
+#   4. dispatches release.yml on that tag. A tag created with GITHUB_TOKEN does not trigger
+#      workflows by itself, but a workflow_dispatch does (GitHub's documented exception). So the
+#      release runs exactly as for a hand-pushed tag: same gate, same PyPI trusted publishing, same
+#      cosign identity (release.yml@refs/tags/v...).
+# main is protected (reviewed PR, required checks, signed commits), so only a merged and reviewed
+# version change can get here.
+
+on:
+  push:
+    branches: [main]
+    paths: [pyproject.toml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tag-release
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # create the tag
+      actions: write # dispatch release.yml
+    steps:
+      - uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # needs the existing tags
+          persist-credentials: false
+      - name: Decide whether this commit is a new release
+        id: v
+        shell: bash
+        run: |
+          v=$(python3 -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
+          [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::version '$v' is not X.Y.Z"; exit 1; }
+          init=$(python3 -c "import sys;sys.path.insert(0,'src');import commitguard as c;print(c.__version__)")
+          [ "$init" = "$v" ] || { echo "::error::pyproject says $v but __init__.py says $init"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/v$v" >/dev/null; then
+            echo "v$v is already tagged; nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          latest=$(git tag -l 'v*' --sort=-v:refname | head -1)
+          if [ -n "$latest" ] && [ "$(printf '%s\n%s\n' "${latest#v}" "$v" | sort -V | tail -1)" != "$v" ]; then
+            echo "::error::$v is not newer than $latest"; exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+      - name: Create the tag and start the release
+        if: steps.v.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: v${{ steps.v.outputs.version }}
+        shell: bash
+        run: |
+          gh api "repos/${GITHUB_REPOSITORY}/git/refs" -f ref="refs/tags/${TAG}" -f sha="${GITHUB_SHA}" > /dev/null
+          gh workflow run release.yml --repo "${GITHUB_REPOSITORY}" --ref "${TAG}"
+          echo "Tagged ${TAG} on ${GITHUB_SHA} and started the release." >> "$GITHUB_STEP_SUMMARY"
