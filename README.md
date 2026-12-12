@@ -22,7 +22,8 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 - **Agent comments are inert.** On GitHub, agent text is posted inside a code block it can't close (runs of 64 or more backticks are refused, well under the 255 at which GitHub's parser stops counting), followed by a CommitGuard footer. GitHub renders nothing inside a code block: no images (which load on view and could carry data out), links, HTML, mentions or reference definitions. On Jira it's posted as a code block too. After an agent has read anything private, a comment containing a web address, `//` link, `mailto:`, `data:` or email address (checked with HTML entities decoded) is held even inside the same private place.
 - **Comments are screened for bot commands.** Command lines (`/close`, `.deploy`, `!approve`, also behind quote or list markers), known bot triggers anywhere in the text (`/approve`, `/merge`...), invisible characters and full-width slashes are refused, because bots read the raw text whatever GitHub renders.
 - **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID, PIN or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored; it expires after 15 minutes and is retired after any failed attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself. A FIDO2 security key's signature records whether the key was touched; CommitGuard refuses one made without a touch.
-- **Batch approval.** One signature can approve up to 50 proposals you reviewed together (`commitguard approve --batch ID ID ... --sign-with KEY`). The signature names every proposal with its digest, and each proposal then goes through every check a single approval does. Proposals with a leak flag (held comments, titles written after a private read) are refused in a batch and need their own decision. One refusal doesn't stop the rest, and the result lists each proposal.
+- **Batch approval.** One signature can approve up to 50 proposals you reviewed together (`commitguard approve --batch ID ID ... --sign-with KEY`). The signature names every proposal with its digest (batches need SSH signing; passkeys confirm one proposal each), and each proposal then goes through every check a single approval does. Proposals with a leak flag (held comments, titles written after a private read) are refused in a batch and need their own decision. One refusal doesn't stop the rest, and the result lists each proposal.
+- **Passkey approvals (optional).** With `pip install 'commitguard-mcp[passkeys]'`, the review-server serves a review page where you approve or reject from any phone or browser with Face ID, a fingerprint, Windows Hello, an Android screen lock or a security key. Each confirmation requires user verification and covers the same thing an SSH signature does: one decision on one proposal exactly as stored, single-use, for 15 minutes. Enrolling a passkey needs a one-time code shown only on the broker's terminal. Passkey decisions are one proposal at a time (batch approval needs an SSH signature), and a passkey alone never allows approval from the agent's own tracker account. See [docs/PASSKEYS.md](docs/PASSKEYS.md), including what that does and doesn't stop.
 
 Every allow-or-deny decision is plain code, not a model. Proposal text shown to reviewers is written by the agent: read it as untrusted.
 
@@ -93,6 +94,8 @@ If the agent and you have only one GitHub or Jira account between you (a solo de
 
 `COMMITGUARD_TOUCH_KEYS` is a comma-separated list of fingerprints, exactly as `ssh-keygen -lf key.pub` prints them (`SHA256:...`). A malformed entry stops the review-server from starting (and the CLI from deciding) rather than being ignored. Set it where `COMMITGUARD_APPROVAL_SIGNERS` is set (the broker's review-server), out of the agent's reach. Each same-account approval is audited with the reason it was allowed (`fido-user-presence` or `declared-touch-key`) and the key's fingerprint.
 
+A [passkey](docs/PASSKEYS.md) confirmation doesn't allow same-account approval, even with user verification: a passkey created by software can report user verification with no one present, and the server can't tell. With one account, approve with an SSH signature as above (the review page still works for rejecting, and for approving when the agent has its own account).
+
 One account means the agent's tracker token can also do anything you can on the tracker. That is safe only when the agent can't read its token, so use one account only with a [broker](docs/BROKER.md).
 
 ## How it compares
@@ -133,6 +136,8 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 | `COMMITGUARD_REVIEWER_JIRA_EMAIL` / `_TOKEN` | none | Reviewer only |
 | `COMMITGUARD_APPROVAL_SIGNERS` | none | An ssh `allowed_signers` file; when set, every decision must be signed |
 | `COMMITGUARD_TOUCH_KEYS` | none | Fingerprints (`SHA256:...`, comma-separated) of signing keys you declare need a person for every signature; lets one account approve its own agent's proposals ([details](#one-account-for-the-agent-and-you)) |
+| `COMMITGUARD_PASSKEYS` | none | review-server: the allowed-passkeys file; turns on the passkey review page (needs the `passkeys` extra) |
+| `REVIEW_RP_ID`, `REVIEW_ORIGIN` | none | Required with passkeys: the page's host name and its exact origin (`https://`, or `http://localhost`) |
 | `COMMITGUARD_COMMENT_TRIGGERS` | none | Extra bot triggers to refuse in comments, comma-separated |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | HTTP listen address. Any other address needs agent keys, or `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` when something in front authenticates every request |
@@ -152,11 +157,13 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 - The leak guard sees only what the agent read through CommitGuard, not files, chat tools or other servers. It treats a Jira project (plus security level) as one audience and errs towards holding.
 - A comment can still trigger automation CommitGuard doesn't know about. Review bots and Jira Automation rules that act on comment text, and add their triggers to `COMMITGUARD_COMMENT_TRIGGERS`.
 - The queue is SQLite: fine for one broker, not for multi-instance hosting. Postgres is planned.
+- Passkeys: run one review-server process (challenges and sessions live in its memory); synced passkeys have no sign counter to check; a passkey created by software can claim user verification, so enrollment is only as safe as write access to the credentials folder ([details](docs/PASSKEYS.md)). The container image doesn't include the passkeys extra yet.
 - Not yet: creating issues, labels and milestones beyond the conventions above, GitHub Projects fields, Jira custom fields, GitHub Enterprise Server, Jira Data Center.
 
 ## More
 
 - [docs/BROKER.md](docs/BROKER.md): the secure deployment for coding agents, step by step
+- [docs/PASSKEYS.md](docs/PASSKEYS.md): approving from a phone or browser with a passkey
 - [docs/THREAT-MODEL.md](docs/THREAT-MODEL.md): what is protected, from whom, and what isn't
 - [docs/ENGINEERING.md](docs/ENGINEERING.md): CI gates, fuzzing, evals, supply chain, monitoring
 - [SECURITY.md](SECURITY.md): reporting a vulnerability and past reviews
