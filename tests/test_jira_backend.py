@@ -186,3 +186,50 @@ def test_adf_text_handles_mentions_and_junk():
     doc = {"type": "doc", "content": [{"type": "paragraph", "content": [
         {"type": "mention", "attrs": {"text": "@Mei"}}, {"type": "text", "text": " hi"}]}, 5, None]}
     assert adf_text(doc) == "@Mei hi\n"
+
+
+def test_backend_selection_from_env(monkeypatch, tmp_path):
+    from commitguard import server
+    conn = connect(tmp_path / "q.db")
+    monkeypatch.setenv("COMMITGUARD_GITHUB_TOKEN", "t")
+    monkeypatch.setenv("COMMITGUARD_GITHUB_REPOS", "acme/app")
+    monkeypatch.setenv("COMMITGUARD_JIRA_URL", BASE)
+    monkeypatch.setenv("COMMITGUARD_JIRA_EMAIL", "e@acme.dev")
+    monkeypatch.setenv("COMMITGUARD_JIRA_TOKEN", "t")
+    monkeypatch.setenv("COMMITGUARD_JIRA_PROJECTS", "ENG")
+    cases = {"jira": JiraAgentTracker, "github, jira": RoutedAgentTracker}
+    for value, cls in cases.items():
+        monkeypatch.setenv("COMMITGUARD_BACKEND", value)
+        assert isinstance(server.agent_tracker_from_env(conn), cls)
+    monkeypatch.setenv("COMMITGUARD_BACKEND", "github")
+    assert type(server.agent_tracker_from_env(conn)).__name__ == "GitHubAgentTracker"
+    for bad in ("gitlab", "sqlite,jira", ","):
+        monkeypatch.setenv("COMMITGUARD_BACKEND", bad)
+        with pytest.raises(ValueError):
+            server.agent_tracker_from_env(conn)
+
+
+def test_cli_builds_routed_reviewer_for_both(monkeypatch, tmp_path, capsys):
+    import sys
+
+    from commitguard import cli, review
+    monkeypatch.setenv("COMMITGUARD_BACKEND", "github,jira")
+    monkeypatch.setenv("COMMITGUARD_REVIEWER_GITHUB_TOKEN", "t")
+    monkeypatch.setenv("COMMITGUARD_GITHUB_REPOS", "acme/app")
+    monkeypatch.setenv("COMMITGUARD_JIRA_URL", BASE)
+    monkeypatch.setenv("COMMITGUARD_REVIEWER_JIRA_EMAIL", "e@acme.dev")
+    monkeypatch.setenv("COMMITGUARD_REVIEWER_JIRA_TOKEN", "t")
+    monkeypatch.setenv("COMMITGUARD_JIRA_PROJECTS", "ENG")
+    seen = {}
+
+    class Spy(review.ReviewerClient):
+        def __init__(self, conn, tracker, name):
+            seen["tracker"] = tracker
+            raise PermissionError("stop here")
+
+    monkeypatch.setattr(cli, "ReviewerClient", Spy)
+    monkeypatch.setattr(sys, "argv", ["commitguard", "--db", str(tmp_path / "q.db"), "reject", "p_x"])
+    with pytest.raises(SystemExit):
+        cli.main()
+    assert isinstance(seen["tracker"], RoutedReviewerTracker)
+    assert "refused: stop here" in capsys.readouterr().err

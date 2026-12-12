@@ -97,7 +97,7 @@ def test_server_never_imports_review_module():
         elif isinstance(node, ast.Import):
             imported |= {a.name for a in node.names}
     assert not any("review" in m for m in imported), imported
-    for mod in ("store.py", "trackers.py", "runlog.py"):
+    for mod in ("store.py", "trackers.py", "runlog.py", "jira.py"):
         assert "from .review" not in (SRC / mod).read_text(encoding="utf-8")
 
 
@@ -215,3 +215,9 @@ def test_every_call_is_logged_with_run_id(server, tmp_path):
     assert [l["tool"] for l in lines] == ["search_issues", "get_issue"]
     assert all(l["run_id"] == "run_test" for l in lines)
     assert lines[1]["outcome"] == "error"
+
+
+def test_jira_agent_allowlist_only_reads_and_posts_comments():
+    from commitguard.jira import JIRA_AGENT_ALLOW
+    assert {m for m, _ in JIRA_AGENT_ALLOW} == {"GET", "POST"}
+    assert all(p.pattern.endswith("/comment") for m, p in JIRA_AGENT_ALLOW if m == "POST")

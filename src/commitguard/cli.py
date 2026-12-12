@@ -18,7 +18,13 @@ import os
 import sys
 
 from .demo import DEMO_ISSUES, seed
-from .review import GitHubReviewerTracker, ReviewerClient, SqliteReviewerTracker
+from .review import (
+    GitHubReviewerTracker,
+    JiraReviewerTracker,
+    ReviewerClient,
+    RoutedReviewerTracker,
+    SqliteReviewerTracker,
+)
 from .store import connect
 
 
@@ -38,10 +44,20 @@ def main() -> None:
     conn = connect(args.db)
 
     def reviewer_tracker():
-        if os.environ.get("COMMITGUARD_BACKEND", "sqlite") == "github":
-            return GitHubReviewerTracker(os.environ.get("COMMITGUARD_REVIEWER_GITHUB_TOKEN", ""),
-                                         os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","))
-        return SqliteReviewerTracker(conn)
+        from .server import backends_from_env
+        names = backends_from_env()
+        if names == {"sqlite"}:
+            return SqliteReviewerTracker(conn)
+        github = jira = None
+        if "github" in names:
+            github = GitHubReviewerTracker(os.environ.get("COMMITGUARD_REVIEWER_GITHUB_TOKEN", ""),
+                                           os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","))
+        if "jira" in names:
+            jira = JiraReviewerTracker(os.environ.get("COMMITGUARD_JIRA_URL", ""),
+                                       os.environ.get("COMMITGUARD_REVIEWER_JIRA_EMAIL", ""),
+                                       os.environ.get("COMMITGUARD_REVIEWER_JIRA_TOKEN", ""),
+                                       os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","))
+        return RoutedReviewerTracker(github=github, jira=jira)
 
     if args.cmd == "seed":
         seed(conn)
