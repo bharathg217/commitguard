@@ -8,6 +8,13 @@ ssh-ed25519, ecdsa-sha2-nistp256/384/521, rsa-sha2-256/512, and the FIDO types
 sk-ssh-ed25519@openssh.com and sk-ecdsa-sha2-nistp256@openssh.com. Anything else returns
 None ("can't tell"), and the caller falls back to ssh-keygen alone.
 
+It also reads what a signature says about its key (``details``): the key type, its SHA256
+fingerprint (as ``ssh-keygen -l`` prints it) and, for FIDO keys, the authenticator's flags
+byte. The flags are covered by the signature, so once the signature verifies they are
+authentic. Bit 0x01 (user presence) means the security key was touched for this signature;
+0x04 (user verification) means a PIN or fingerprint was checked too. ``ssh-keygen -Y verify``
+does not check these flags (tested with OpenSSH 9.6), so CommitGuard does.
+
 Format: PROTOCOL.sshsig and PROTOCOL.u2f in the OpenSSH source.
 """
 
@@ -41,6 +48,11 @@ class _Reader:
         return int.from_bytes(self.string(), "big", signed=True)
 
 
+SK_KEY_TYPES = (b"sk-ssh-ed25519@openssh.com", b"sk-ecdsa-sha2-nistp256@openssh.com")
+USER_PRESENT = 0x01
+USER_VERIFIED = 0x04
+
+
 def _pack(b: bytes) -> bytes:
     return len(b).to_bytes(4, "big") + b
 
@@ -56,6 +68,36 @@ def parse(armored: str) -> dict | None:
                "hash_alg": r.string(), "signature": r.string()}
         return out if r.pos == len(blob) else None
     except (IndexError, ValueError):
+        return None
+
+
+def fingerprint(key_blob: bytes) -> str:
+    """The key's fingerprint exactly as ``ssh-keygen -lf key.pub`` prints it."""
+    return "SHA256:" + base64.b64encode(hashlib.sha256(key_blob).digest()).decode().rstrip("=")
+
+
+def details(armored: str) -> dict | None:
+    """Key type, fingerprint and (FIDO keys only, else None) the flags byte of a signature,
+    or None if the signature is malformed. Says nothing about validity: verify first."""
+    sig = parse(armored)
+    if sig is None:
+        return None
+    try:
+        ktype = _Reader(sig["public_key"]).string()
+        s = _Reader(sig["signature"])
+        stype = s.string()
+        s.string()  # the signature bytes
+        flags = None
+        if ktype in SK_KEY_TYPES:
+            if stype != ktype:
+                return None
+            flags = s.take(1)[0]
+            s.u32()  # the authenticator's signature counter
+            if s.pos != len(sig["signature"]):
+                return None
+        return {"key_type": ktype.decode("ascii", "replace"), "fingerprint": fingerprint(sig["public_key"]),
+                "sk_flags": flags}
+    except ValueError:
         return None
 
 

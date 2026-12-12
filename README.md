@@ -21,7 +21,8 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 - **Leak guard.** For 24 hours, CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) each agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs a signed-off acknowledgement. It sees only what the agent read through CommitGuard.
 - **Agent comments are inert.** On GitHub, agent text is posted inside a code block it can't close (runs of 64 or more backticks are refused, well under the 255 at which GitHub's parser stops counting), followed by a CommitGuard footer. GitHub renders nothing inside a code block: no images (which load on view and could carry data out), links, HTML, mentions or reference definitions. On Jira it's posted as a code block too. After an agent has read anything private, a comment containing a web address, `//` link, `mailto:`, `data:` or email address (checked with HTML entities decoded) is held even inside the same private place.
 - **Comments are screened for bot commands.** Command lines (`/close`, `.deploy`, `!approve`, also behind quote or list markers), known bot triggers anywhere in the text (`/approve`, `/merge`...), invisible characters and full-width slashes are refused, because bots read the raw text whatever GitHub renders.
-- **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored; it expires after 15 minutes and is retired after any failed attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself.
+- **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID, PIN or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored; it expires after 15 minutes and is retired after any failed attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself. A FIDO2 security key's signature records whether the key was touched; CommitGuard refuses one made without a touch.
+- **Batch approval.** One signature can approve up to 50 proposals you reviewed together (`commitguard approve --batch ID ID ... --sign-with KEY`). The signature names every proposal with its digest, and each proposal then goes through every check a single approval does. Proposals with a leak flag (held comments, titles written after a private read) are refused in a batch and need their own decision. One refusal doesn't stop the rest, and the result lists each proposal.
 
 Every allow-or-deny decision is plain code, not a model. Proposal text shown to reviewers is written by the agent: read it as untrusted.
 
@@ -68,17 +69,31 @@ export COMMITGUARD_JIRA_TOKEN=...                # an API token for the agent's 
 commitguard-server
 ```
 
-Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's, and if the agent token's account can't be read (GitHub `/user`, Jira `/myself`), nothing is filed. The agent token must therefore be a user or bot-account token; GitHub App installation tokens aren't supported yet. The reviewer account needs triage access on GitHub, or assignee and label changes are silently dropped (CommitGuard detects this and doesn't record them as approved).
+Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's (unless decisions are signed with a key that shows a person acted, see [One account for the agent and you](#one-account-for-the-agent-and-you)), and if the agent token's account can't be read (GitHub `/user`, Jira `/myself`), nothing is filed. The agent token must therefore be a user or bot-account token; GitHub App installation tokens aren't supported yet. The reviewer account needs triage access on GitHub, or assignee and label changes are silently dropped (CommitGuard detects this and doesn't record them as approved).
 
 On GitHub, owner is the assignee, status is open/closed plus a `status:` label, and due date is a `due:` label. On Jira, owner is the assignee (Jira Cloud account id), status moves through your workflow's transitions, and due date is the due date. Where your Jira plan has native transition approvals, use them for status too: Jira's workflow enforces them, not only on CommitGuard's path.
 
 ## How approval works
 
 1. **Claim.** The proposal moves from `pending` to `applying` with a conditional update, so only one reviewer can win. A rejected proposal can never ship.
-2. **Check.** Not expired (7 days); the agent's account is known and isn't the reviewer's; the issue still matches what the agent saw: the proposed fields plus a fingerprint of state, title, labels and assignees (GitHub) or status, assignee, due date, title and security level (Jira); and, with signed decisions, a valid signature over the proposal's digest. Edits to other parts of the issue, such as the body, don't block approval.
+2. **Check.** Not expired (7 days); the agent's account is known and isn't the reviewer's (or the same account is allowed by a signature that shows a person acted, below); the issue still matches what the agent saw: the proposed fields plus a fingerprint of state, title, labels and assignees (GitHub) or status, assignee, due date, title and security level (Jira); and, with signed decisions, a valid signature over the proposal's digest. Edits to other parts of the issue, such as the body, don't block approval.
 3. **Apply, verify, then record.** Jira status transitions run first, so a workflow that refuses them leaves nothing half done. After writing, the issue is re-read to confirm the change landed. If a write may have landed but its answer was lost, or didn't take effect, the proposal stays `applying` and `commitguard reconcile <id>` compares the tracker with the change, including partly applied ones.
 
 Every step writes to the audit log, including the text of posted comments.
+
+### One account for the agent and you
+
+If the agent and you have only one GitHub or Jira account between you (a solo developer, say), approval by that account is allowed only when decisions are signed (`COMMITGUARD_APPROVAL_SIGNERS` set) and the signature shows a person acted. Without signing, same-account approval is refused as before.
+
+| Signing key | Same account allowed? | Why |
+|---|---|---|
+| FIDO2 security key (`ed25519-sk` or `ecdsa-sk`: YubiKey or any FIDO2 key) | Yes | The key sets a user-presence flag in each signature only when it is touched, and the flag is covered by the signature. CommitGuard checks it (`ssh-keygen -Y verify` doesn't, as of OpenSSH 9.6). This is proof, and works on Windows, Linux and macOS with an OpenSSH build that supports security keys. |
+| A key that needs Touch ID, a PIN or similar for every signature but can't show it in the signature (for example a Secure Enclave key made with Secretive on a Mac, or a smart-card key with a touch-always policy) | Only if you list its fingerprint in `COMMITGUARD_TOUCH_KEYS` | This is your **declaration**, not proof: an ordinary signature looks the same whether or not the key asked you. List only keys you made to require a person for every signature. |
+| A key file (`~/.ssh/id_ed25519` and similar) | No | An agent on the same machine could use the file as easily as you can. The refusal says so and how to fix it: a security key, a declared Touch ID or PIN key, or a second tracker account for the agent. |
+
+`COMMITGUARD_TOUCH_KEYS` is a comma-separated list of fingerprints, exactly as `ssh-keygen -lf key.pub` prints them (`SHA256:...`). A malformed entry stops the review-server from starting (and the CLI from deciding) rather than being ignored. Set it where `COMMITGUARD_APPROVAL_SIGNERS` is set (the broker's review-server), out of the agent's reach. Each same-account approval is audited with the reason it was allowed (`fido-user-presence` or `declared-touch-key`) and the key's fingerprint.
+
+One account means the agent's tracker token can also do anything you can on the tracker. That is safe only when the agent can't read its token, so use one account only with a [broker](docs/BROKER.md).
 
 ## How it compares
 
@@ -117,6 +132,7 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 | `COMMITGUARD_REVIEWER_GITHUB_TOKEN` | none | Reviewer only (CLI or review-server), never the agent |
 | `COMMITGUARD_REVIEWER_JIRA_EMAIL` / `_TOKEN` | none | Reviewer only |
 | `COMMITGUARD_APPROVAL_SIGNERS` | none | An ssh `allowed_signers` file; when set, every decision must be signed |
+| `COMMITGUARD_TOUCH_KEYS` | none | Fingerprints (`SHA256:...`, comma-separated) of signing keys you declare need a person for every signature; lets one account approve its own agent's proposals ([details](#one-account-for-the-agent-and-you)) |
 | `COMMITGUARD_COMMENT_TRIGGERS` | none | Extra bot triggers to refuse in comments, comma-separated |
 | `COMMITGUARD_TRANSPORT` | `stdio` | `stdio` or `streamable-http` |
 | `HOST`, `PORT` | `127.0.0.1`, `8080` | HTTP listen address. Any other address needs agent keys, or `COMMITGUARD_ALLOW_UNAUTHENTICATED=1` when something in front authenticates every request |

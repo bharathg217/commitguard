@@ -17,6 +17,10 @@ Endpoints:
                       comment text and new titles (possibly private) need a signed request.
     POST /decisions   {"proposal_id", "decision": "approve"|"reject", "signature", "reason",
                       "allow_leak"}. Anyone may post; only a valid signature does anything.
+    POST /decisions/batch  {"items": [{"proposal_id", "digest"}, ...] (1 to 50), "signature"}:
+                      one signature approves every listed proposal at the listed digest. Each is
+                      then checked and applied on its own; leak-flagged proposals are refused.
+                      The answer lists the result for every proposal.
 """
 
 from __future__ import annotations
@@ -28,12 +32,21 @@ import os
 import time
 from typing import Any
 
-from .review import ReviewerClient, proposal_digest, rotate_nonce, verify_decision, verify_signed
+from .review import (
+    ReviewerClient,
+    batch_items,
+    check_batch,
+    proposal_digest,
+    rotate_nonce,
+    touch_keys_from_env,
+    verify_decision,
+    verify_signed,
+)
 from .store import connect
 
 LIST_WINDOW_SECONDS = 300
 SIGNATURE_CHECKS_AT_ONCE = 4  # ssh-keygen runs at a time; unsigned requests never start one
-MAX_BODY = 16 * 1024
+MAX_BODY = 32 * 1024  # a 50-proposal batch is about 6 KB
 
 
 def list_message(timestamp: int) -> bytes:
@@ -59,6 +72,10 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
     if not signers_file or not os.path.isfile(signers_file):
         raise SystemExit("review-server needs COMMITGUARD_APPROVAL_SIGNERS (an ssh allowed_signers file): "
                          "signatures are its only authentication")
+    try:
+        touch_keys_from_env()  # a malformed COMMITGUARD_TOUCH_KEYS stops the server at start, not mid-decision
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
 
     checks = asyncio.Semaphore(SIGNATURE_CHECKS_AT_ONCE)
 
@@ -136,6 +153,43 @@ def review_app(db_path: str, tracker_factory, signers_file: str, allowed_hosts: 
             if headers.get("x-commitguard-signature") and await checked(signed_listing, headers):
                 return await respond(send, 200, {"full": True, "proposals": rows})
             return await respond(send, 200, {"full": False, "proposals": [_redact(r) for r in rows]})
+        if method == "POST" and path == "/decisions/batch":
+            try:
+                data = json.loads(await read_body(receive) or b"{}")
+                if not isinstance(data, dict):
+                    return await respond(send, 400, {"error": "send a JSON object"})
+                signature = str(data.get("signature", ""))
+                if "BEGIN SSH SIGNATURE" not in signature:  # costs nothing to refuse, so nothing to limit
+                    raise PermissionError("a signed batch is required "
+                                          "(commitguard approve --batch <id> <id> ... --sign-with <key>)")
+                try:
+                    items = batch_items(data.get("items"))
+                except ValueError as exc:
+                    return await respond(send, 400, {"error": str(exc)})
+                # The signed message carries every digest, so it is checked without the database
+                # or the tracker; only a genuine signature from a listed key goes further.
+                await checked(check_batch, signers_file, items, signature)
+
+                def decide_batch() -> dict:
+                    return client().approve_batch(items, signature=signature)
+
+                try:
+                    result = await asyncio.to_thread(decide_batch)
+                except Exception:
+                    conn = connect(db_path)  # a valid batch failed as a whole: retire it for every item
+                    try:
+                        for pid in items:
+                            rotate_nonce(conn, pid)
+                    finally:
+                        conn.close()
+                    raise
+                return await respond(send, 200, result)
+            except PermissionError as exc:
+                return await respond(send, 403, {"error": str(exc)})
+            except ValueError as exc:
+                return await respond(send, 409, {"error": str(exc)})
+            except RuntimeError as exc:
+                return await respond(send, 502, {"error": f"tracker unavailable: {exc}"})
         if method == "POST" and path == "/decisions":
             try:
                 data = json.loads(await read_body(receive) or b"{}")

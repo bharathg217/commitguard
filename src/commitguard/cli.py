@@ -3,6 +3,7 @@
   commitguard seed
   commitguard review    [--remote URL] [--sign-with KEY]
   commitguard approve   <proposal_id> [--sign-with KEY] [--remote URL] [--allow-leak]
+  commitguard approve   --batch <id> <id> ... [--sign-with KEY] [--remote URL]
   commitguard reject    <proposal_id> [--sign-with KEY] [--remote URL] --reason "..."
   commitguard reconcile <proposal_id>
   commitguard new-agent-key <agent-name>
@@ -35,6 +36,8 @@ from .review import (
     ReviewerClient,
     RoutedReviewerTracker,
     SqliteReviewerTracker,
+    batch_items,
+    sign_batch,
     sign_bytes,
     sign_decision,
 )
@@ -88,7 +91,7 @@ def main() -> None:
     rs.add_argument("--port", type=int, default=int(os.environ.get("REVIEW_PORT", "8090")))
     for name in ("approve", "reject", "reconcile"):
         s = sub.add_parser(name)
-        s.add_argument("proposal_id")
+        s.add_argument("proposal_id", nargs="?" if name == "approve" else None)
         s.add_argument("--reviewer", default=os.environ.get("USER") or os.environ.get("USERNAME", ""))
         if name == "reject":
             s.add_argument("--reason", default="")
@@ -100,7 +103,15 @@ def main() -> None:
         if name == "approve":
             s.add_argument("--allow-leak", action="store_true",
                            help="approve a title written after the agent read somewhere more private")
+            s.add_argument("--batch", nargs="+", metavar="ID",
+                           help="approve these proposals with one signature (up to 50; leak-flagged ones "
+                                "are refused and need their own approval)")
     args = p.parse_args()
+    if args.cmd == "approve":
+        if bool(args.proposal_id) == bool(args.batch):
+            p.error("approve takes one proposal id, or --batch with one or more ids")
+        if args.batch and args.allow_leak:
+            p.error("--allow-leak can't be used with --batch: approve each leak-flagged proposal on its own")
 
     if args.cmd == "new-agent-key":
         import hashlib
@@ -135,6 +146,10 @@ def main() -> None:
     if result is None:
         return
     print(json.dumps(result, indent=2) if result != [] else "No pending proposals.")
+    if isinstance(result, dict) and result.get("batch") and result.get("refused"):
+        print(f"refused: {result['refused']} of {result['approved'] + result['refused']} proposals were not "
+              "approved (see each one's error above)", file=sys.stderr)
+        raise SystemExit(1)
 
 
 def decision_name(args) -> str:
@@ -151,6 +166,11 @@ def local_command(args) -> Any:
     if args.cmd == "review":
         return ReviewerClient(conn, SqliteReviewerTracker(conn), "viewer").pending()
     reviewer = ReviewerClient(conn, reviewer_tracker(conn), args.reviewer)
+    if getattr(args, "batch", None):
+        rows = {r["id"]: r for r in reviewer.pending()}
+        items = _batch_from(args.batch, rows, "in this database")
+        signature = sign_batch(items, os.path.expanduser(args.sign_with)) if args.sign_with else None
+        return reviewer.approve_batch(items, signature=signature)
     signature = None
     if getattr(args, "sign_with", None):
         signature = sign_decision(decision_name(args), args.proposal_id, reviewer.digest(args.proposal_id),
@@ -160,6 +180,21 @@ def local_command(args) -> Any:
     if args.cmd == "reject":
         return reviewer.reject(args.proposal_id, args.reason, signature=signature)
     return reviewer.reconcile(args.proposal_id)
+
+
+def _batch_from(ids: list[str], pending: dict[str, dict], where: str) -> dict[str, str]:
+    """{id: digest} for the batch, refused before anything is signed if an id isn't pending or
+    carries a leak flag, so a touch is never spent on a batch that can't go through."""
+    if len(set(ids)) != len(ids):
+        raise ValueError("a proposal id is listed twice in --batch")
+    missing = [i for i in ids if i not in pending or pending[i]["state"] != "pending"]
+    if missing:
+        raise LookupError(f"not pending {where}: {', '.join(missing)}")
+    leaky = [i for i in ids if pending[i].get("leak_sources")]
+    if leaky:
+        raise PermissionError(f"{', '.join(leaky)} carry a leak flag and can't be approved in a batch; "
+                              "approve each on its own (with --allow-leak for a new title)")
+    return batch_items({i: pending[i]["digest"] for i in ids})
 
 
 def remote_command(args) -> Any:
@@ -175,6 +210,12 @@ def remote_command(args) -> Any:
         return listing["proposals"]
     if not args.sign_with:
         raise PermissionError("remote decisions must be signed: add --sign-with <key>")
+    if getattr(args, "batch", None):
+        items = _batch_from(args.batch, {r["id"]: r for r in listing["proposals"]}, f"on {args.remote}")
+        signature = sign_batch(items, os.path.expanduser(args.sign_with))
+        return _remote(args.remote, "/decisions/batch",
+                       {"items": [{"proposal_id": k, "digest": v} for k, v in items.items()],
+                        "signature": signature})
     match = [r for r in listing["proposals"] if r["id"] == args.proposal_id]
     if not match:
         raise LookupError(f"proposal {args.proposal_id} is not pending on {args.remote}")

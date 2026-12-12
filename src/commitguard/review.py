@@ -42,9 +42,10 @@ REVIEWER_ALLOW = AGENT_ALLOW + [
 # --------------------------------------------------------------------------- signed decisions
 # With COMMITGUARD_APPROVAL_SIGNERS set (an ssh allowed_signers file), every approve or
 # reject must carry an SSH signature over the proposal's digest from a listed key. Use a key
-# that needs a human for every signature (a macOS Secure Enclave key with "Requires
-# Authentication" via Secretive, or a FIDO2 security key): then no process on the machine,
-# an AI agent included, can approve, even with the reviewer's files and tokens.
+# that needs a human for every signature (a FIDO2 security key on any OS, or a key such as a
+# Secretive Secure Enclave key on a Mac that requires Touch ID): then no process on the
+# machine, an AI agent included, can approve, even with the reviewer's files and tokens.
+# FIDO2 signatures must carry the user-presence (touch) flag; ssh-keygen doesn't check it.
 SIGNATURE_NAMESPACE = "commitguard"
 
 
@@ -136,6 +137,64 @@ def _listed_keys(signers_file: str) -> set[bytes]:
     return keys
 
 
+class Signer:
+    """Who signed a decision, and what the signature proves about how it was made."""
+
+    def __init__(self, name: str, key_type: str, fingerprint: str, sk_flags: int | None, touch_declared: bool):
+        self.name, self.key_type, self.fingerprint = name, key_type, fingerprint
+        self.sk_flags, self.touch_declared = sk_flags, touch_declared
+
+    @property
+    def human_proof(self) -> str | None:
+        """Why we believe a person acted for this signature, or None.
+
+        - "fido-user-presence": a FIDO2 security key signed with its user-presence flag set,
+          which the key sets only when it is touched. Proven by the signature itself.
+        - "declared-touch-key": the operator listed this key in COMMITGUARD_TOUCH_KEYS as one
+          that needs Touch ID, a PIN or similar for every signature. A declaration, not proof:
+          nothing in an ordinary (non-FIDO) signature shows how the key was unlocked.
+        """
+        if self.sk_flags is not None:
+            return "fido-user-presence" if self.sk_flags & sshsig.USER_PRESENT else None
+        return "declared-touch-key" if self.touch_declared else None
+
+    def audit(self) -> dict:
+        out: dict[str, Any] = {"signer": self.name, "key": self.fingerprint, "key_type": self.key_type}
+        if self.sk_flags is not None:
+            out["fido_user_present"] = bool(self.sk_flags & sshsig.USER_PRESENT)
+            out["fido_user_verified"] = bool(self.sk_flags & sshsig.USER_VERIFIED)
+        return out
+
+
+_FINGERPRINT = re.compile(r"SHA256:[A-Za-z0-9+/]{43}", re.ASCII)
+
+
+def touch_keys_from_env(value: str | None = None) -> frozenset[str]:
+    """COMMITGUARD_TOUCH_KEYS: comma-separated SHA256 fingerprints (``ssh-keygen -lf key.pub``)
+    of keys the operator declares need a person for every signature. A malformed entry is an
+    error, not silently ignored, so a typo can't quietly change who may approve."""
+    raw = os.environ.get("COMMITGUARD_TOUCH_KEYS", "") if value is None else value
+    keys = [k.strip() for k in raw.split(",") if k.strip()]
+    for k in keys:
+        if not _FINGERPRINT.fullmatch(k):
+            raise ValueError(f"COMMITGUARD_TOUCH_KEYS: {k[:60]!r} is not a SHA256 key fingerprint "
+                             "(run: ssh-keygen -lf <key>.pub and copy the SHA256:... part)")
+    return frozenset(keys)
+
+
+def _check_key_facts(armored: str) -> dict:
+    """Refuse a FIDO signature made without a touch, before any slower check runs."""
+    facts = sshsig.details(armored)
+    if facts is None:
+        raise PermissionError("the signature does not match this decision on this proposal")
+    flags = facts["sk_flags"]
+    if flags is not None and not flags & sshsig.USER_PRESENT:
+        raise PermissionError("the security key made this signature without being touched (its user-presence "
+                              "flag is not set, as with a key made with -O no-touch-required); CommitGuard "
+                              "accepts security-key signatures only with a touch")
+    return facts
+
+
 def verify_signed(signers_file: str, message: bytes, signature: str) -> str | None:
     """The allowed_signers name whose key signed ``message``, or None. A signature whose key
     isn't listed is refused before ssh-keygen starts, so junk can't queue up checks."""
@@ -146,6 +205,10 @@ def verify_signed(signers_file: str, message: bytes, signature: str) -> str | No
         return None
     if sshsig.verifies(signature, SIGNATURE_NAMESPACE, message) is False:
         return None  # a forgery: refused in microseconds, before any ssh-keygen runs
+    try:
+        _check_key_facts(signature)
+    except PermissionError:
+        return None
     keygen = _ssh_keygen()
     with tempfile.TemporaryDirectory() as d:
         sig = os.path.join(d, "message.sig")
@@ -162,28 +225,95 @@ def verify_signed(signers_file: str, message: bytes, signature: str) -> str | No
         return names[0] if checked.returncode == 0 else None
 
 
-def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
-    """Return the signer's name from allowed_signers, or raise PermissionError."""
-    signed_at, armored = _split_signature(signature)
+def _check_signed(signers_file: str, message: bytes, signed_at: int | None, armored: str,
+                  touch_keys: frozenset[str], what: str) -> Signer:
     if signed_at is None or "BEGIN SSH SIGNATURE" not in armored or len(armored) > 8000:
-        raise PermissionError("a signed decision is required (commitguard approve <id> --sign-with <key>)")
+        raise PermissionError(f"a signed decision is required ({what})")
     age = time.time() - signed_at
     if age > DECISION_LIFETIME_SECONDS or age < -60:
         raise PermissionError("this signed decision has expired (they last 15 minutes); sign it again")
     key = _signature_key(armored)
     if key is None or key not in _listed_keys(signers_file):
         raise PermissionError("the signature is not from a key in the allowed signers file")
-    message = decision_message(decision, proposal_id, digest, signed_at)
     if sshsig.verifies(armored, SIGNATURE_NAMESPACE, message) is False:
         # Checked in-process first: a forged signature (even one carrying a real public key)
         # never starts ssh-keygen, so a flood of them can't delay a real approval.
         raise PermissionError("the signature does not match this decision on this proposal")
+    facts = _check_key_facts(armored)
     if not _principals(signers_file, armored):
         raise PermissionError("the signature is not from a key in the allowed signers file")
-    signer = verify_signed(signers_file, decision_message(decision, proposal_id, digest, signed_at), armored)
-    if signer is None:
+    name = verify_signed(signers_file, message, armored)
+    if name is None:
         raise PermissionError("the signature does not match this decision on this proposal")
-    return signer
+    return Signer(name, facts["key_type"], facts["fingerprint"], facts["sk_flags"],
+                  facts["fingerprint"] in touch_keys)
+
+
+def check_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str,
+                   touch_keys: frozenset[str] = frozenset()) -> Signer:
+    """The verified signer of one decision on one proposal, or PermissionError."""
+    signed_at, armored = _split_signature(signature)
+    return _check_signed(signers_file, decision_message(decision, proposal_id, digest, signed_at or 0),
+                         signed_at, armored, touch_keys, "commitguard approve <id> --sign-with <key>")
+
+
+def verify_decision(signers_file: str, decision: str, proposal_id: str, digest: str, signature: str) -> str:
+    """Return the signer's name from allowed_signers, or raise PermissionError."""
+    return check_decision(signers_file, decision, proposal_id, digest, signature).name
+
+
+# --------------------------------------------------------------------------- batch approval
+# One signature approves a set of proposals the reviewer looked at together. The signed
+# message names every proposal with its digest, so it covers each one exactly as stored,
+# and every proposal is then checked and applied on its own, exactly like a single approval.
+MAX_BATCH = 50
+_PROPOSAL_ID = re.compile(r"p_[0-9a-f]{10}", re.ASCII)
+_DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
+
+
+def batch_items(items: Any) -> dict[str, str]:
+    """Validate {proposal_id: digest} (or a list of {"proposal_id", "digest"}). ValueError if bad."""
+    if isinstance(items, list):
+        pairs = []
+        for it in items:
+            if not isinstance(it, dict):
+                raise ValueError("each batch item needs proposal_id and digest")
+            pairs.append((it.get("proposal_id"), it.get("digest")))
+    elif isinstance(items, dict):
+        pairs = list(items.items())
+    else:
+        raise ValueError("a batch is a list of proposals")
+    if not 1 <= len(pairs) <= MAX_BATCH:
+        raise ValueError(f"a batch holds 1 to {MAX_BATCH} proposals; this one has {len(pairs)}")
+    out: dict[str, str] = {}
+    for pid, digest in pairs:
+        if not isinstance(pid, str) or not _PROPOSAL_ID.fullmatch(pid):
+            raise ValueError(f"not a proposal id: {str(pid)[:40]!r}")
+        if not isinstance(digest, str) or not _DIGEST.fullmatch(digest):
+            raise ValueError(f"not a proposal digest for {pid}")
+        if pid in out:
+            raise ValueError(f"{pid} is in the batch twice")
+        out[pid] = digest
+    return out
+
+
+def batch_message(items: dict[str, str], signed_at: int) -> bytes:
+    """Ids are fixed-format (p_ + 10 hex) and digests 64 hex, so '=' and ',' can't be
+    forged inside them; sorting makes the message independent of the order sent."""
+    listed = ",".join(f"{pid}={items[pid]}" for pid in sorted(items))
+    return f"commitguard-batch:v1:approve:{signed_at}:{len(items)}:{listed}".encode()
+
+
+def sign_batch(items: dict[str, str], key_path: str) -> str:
+    signed_at = int(time.time())
+    return f"t={signed_at}\n" + sign_bytes(batch_message(batch_items(items), signed_at), key_path)
+
+
+def check_batch(signers_file: str, items: dict[str, str], signature: str,
+                touch_keys: frozenset[str] = frozenset()) -> Signer:
+    signed_at, armored = _split_signature(signature)
+    return _check_signed(signers_file, batch_message(items, signed_at or 0), signed_at, armored, touch_keys,
+                         "commitguard approve --batch <id> <id> ... --sign-with <key>")
 
 
 def _principals(signers_file: str, signature: str) -> list[str]:
@@ -280,8 +410,10 @@ class ReviewerClient:
        stays in 'applying' (it can't be approved again) and `commitguard reconcile` resolves it.
     """
 
-    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None):
+    def __init__(self, conn: sqlite3.Connection, tracker, reviewer: str, signers: str | None = None,
+                 touch_keys: str | None = None):
         signers = signers or os.environ.get("COMMITGUARD_APPROVAL_SIGNERS") or None
+        self.touch_keys = touch_keys_from_env(touch_keys)
         name = (reviewer or "").strip()
         verified = tracker.identity() if hasattr(tracker, "identity") else None
         if verified:
@@ -301,6 +433,7 @@ class ReviewerClient:
                                   "nothing can be approved until that works (check the token)")
         self.principals = {p for p in (found or "").split(",") if p}
         self.signers = signers
+        self.signer: Signer | None = None
 
     def digest(self, proposal_id: str) -> str:
         row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
@@ -311,8 +444,12 @@ class ReviewerClient:
     def _check_signature(self, row: Any, decision: str, signature: str | None) -> None:
         if not self.signers:
             return
-        signer = verify_decision(self.signers, decision, row["id"], proposal_digest(row), signature or "")
-        self.reviewer, self.verified = f"{signer} (signed)", True
+        self._signed_by(check_decision(self.signers, decision, row["id"], proposal_digest(row), signature or "",
+                                       self.touch_keys))
+
+    def _signed_by(self, signer: Signer) -> None:
+        self.signer = signer
+        self.reviewer, self.verified = f"{signer.name} (signed)", True
 
     def pending(self, expire: bool = True) -> list[dict]:
         if expire:
@@ -362,13 +499,78 @@ class ReviewerClient:
 
     def approve(self, proposal_id: str, allow_leak: bool = False, signature: str | None = None) -> dict:
         self.expire_stale()
+        pre = None
         if self.signers:  # verify before claiming, against the proposal exactly as stored
-            pre = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
-            if pre is None:
-                raise LookupError(f"proposal {proposal_id} not found")
+            pre = self._row(proposal_id)
             self._check_signature(pre, "approve+leak" if allow_leak else "approve", signature)
-        row = self._claim(proposal_id, "applying", signed_row=pre if self.signers else None)
-        if self.signers and proposal_digest(row) != proposal_digest(pre):
+        return self._approve_row(proposal_id, pre, allow_leak)
+
+    def _row(self, proposal_id: str) -> sqlite3.Row:
+        row = self._conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+        if row is None:
+            raise LookupError(f"proposal {proposal_id} not found")
+        return row
+
+    def approve_batch(self, items: Any, signature: str | None = None) -> dict:
+        """Approve several proposals with one signature over all of their digests.
+
+        The signature is checked once, over the whole set; then each proposal goes through
+        every check a single approval does (claim on the signed digest and nonce, account,
+        drift, apply, re-read). Proposals carrying a leak flag are refused here: each needs
+        its own decision. One failure doesn't stop the rest; each failed proposal gets a new
+        nonce, so the batch signature can never approve it later.
+        """
+        wanted = batch_items(items)
+        self.expire_stale()
+        if self.signers:
+            self._signed_by(check_batch(self.signers, wanted, signature or "", self.touch_keys))
+        results = []
+        try:
+            for pid in sorted(wanted):
+                try:
+                    results.append(self._approve_in_batch(pid, wanted[pid]))
+                except Exception as exc:  # one failure must not stop the others
+                    results.append({"proposal_id": pid, "state": "refused", "error": str(exc)[:500]})
+        finally:
+            done = {r["proposal_id"] for r in results if r.get("state") == "approved"}
+            for pid in wanted:
+                if pid not in done:
+                    rotate_nonce(self._conn, pid)  # this signature can't be tried on it again
+        approved = sum(1 for r in results if r["state"] == "approved")
+        with self._conn:
+            audit(self._conn, self.reviewer, "approve_batch",
+                  {"proposals": sorted(wanted), "approved": approved,
+                   "refused": {r["proposal_id"]: r["error"][:200] for r in results if r["state"] != "approved"},
+                   **(self.signer.audit() if self.signer else {})})
+        return {"batch": True, "reviewer": self.reviewer, "reviewer_verified": self.verified,
+                "approved": approved, "refused": len(results) - approved, "results": results}
+
+    def _approve_in_batch(self, proposal_id: str, signed_digest: str) -> dict:
+        pre = self._row(proposal_id)
+        if proposal_digest(pre) != signed_digest:
+            raise PermissionError("the proposal is not the one in the batch (it changed, or was signed for an "
+                                  "earlier attempt); review it again")
+        if pre["leak_sources"]:
+            raise PermissionError("this proposal was written after the agent read somewhere more private; it "
+                                  "can't be approved in a batch. Review it on its own: commitguard approve "
+                                  f"{proposal_id} (with --allow-leak for a new title)")
+        return self._approve_row(proposal_id, pre, allow_leak=False)
+
+    def _self_approval_refused(self) -> str:
+        if not self.signers:
+            return ("the reviewer token belongs to the same account as the agent's token; "
+                    "use a different account to approve")
+        key = f" ({self.signer.key_type} {self.signer.fingerprint})" if self.signer else ""
+        return ("the agent and the reviewer use the same tracker account, and this signature" + key +
+                " doesn't show that a person approved it: an agent on this machine could use a key file, or a key "
+                "that doesn't ask for you, as easily as you can. To approve from one account, sign with a FIDO2 "
+                "security key (an ed25519-sk or ecdsa-sk key: its touch is proven in the signature), or with a key "
+                "that needs Touch ID, a PIN or similar for every signature, listed by its fingerprint in "
+                "COMMITGUARD_TOUCH_KEYS. Otherwise give the agent its own tracker account.")
+
+    def _approve_row(self, proposal_id: str, pre: Any, allow_leak: bool) -> dict:
+        row = self._claim(proposal_id, "applying", signed_row=pre)
+        if pre is not None and proposal_digest(row) != proposal_digest(pre):
             self._release(proposal_id, "proposal changed after signing")
             raise PermissionError("the proposal changed after it was signed")
         agent_principals = {p for p in (row["agent_principal"] or "").split(",") if p}
@@ -377,10 +579,17 @@ class ReviewerClient:
             self._release(proposal_id, "agent account unknown")
             raise PermissionError("this proposal doesn't record which account the agent used, so "
                                   "self-approval can't be ruled out; reject it and let the agent re-propose")
-        if row["agent_id"].casefold() == self.reviewer.casefold() or agent_principals & self.principals:
+        solo = None
+        if agent_principals & self.principals:
+            # Same tracker account. Allowed only when the signature shows a person acted (a
+            # FIDO touch) or the key is declared to need one; never on an unsigned decision.
+            solo = self.signer.human_proof if (self.signers and self.signer) else None
+            if solo is None:
+                self._release(proposal_id, "self-approval")
+                raise PermissionError(self._self_approval_refused())
+        if row["agent_id"].casefold() == self.reviewer.casefold():
             self._release(proposal_id, "self-approval")
-            raise PermissionError("the reviewer token belongs to the same account as the agent's token; "
-                                  "use a different account to approve")
+            raise PermissionError("the reviewer has the agent's name; a named human reviewer is required")
         changes = json.loads(row["changes"])
         if row["leak_sources"] and "comment" not in changes and not allow_leak:
             self._release(proposal_id, "leak acknowledgement required")
@@ -408,12 +617,12 @@ class ReviewerClient:
                 # Same database: apply and record in one transaction.
                 with self._conn:
                     self._tracker.apply(row["issue_id"], changes, self.reviewer)
-                    self._finalize(proposal_id, row, changes)
+                    self._finalize(proposal_id, row, changes, solo)
             else:
                 self._tracker.apply(row["issue_id"], changes, self.reviewer)
                 self._verify_landed(row["issue_id"], changes)
                 with self._conn:
-                    self._finalize(proposal_id, row, changes)
+                    self._finalize(proposal_id, row, changes, solo)
         except ApplyUncertain as exc:
             # Something may have been written. Releasing to pending would let a second
             # approval apply it twice (or trip the drift check forever), so it stays
@@ -444,15 +653,19 @@ class ReviewerClient:
             raise ApplyUncertain(f"the tracker accepted the write but {', '.join(missing)} didn't change "
                                  "(does the reviewer account have triage access?)")
 
-    def _finalize(self, proposal_id: str, row: sqlite3.Row, changes: dict) -> None:
+    def _finalize(self, proposal_id: str, row: sqlite3.Row, changes: dict, solo: str | None = None) -> None:
         cur = self._conn.execute(
             "UPDATE proposals SET state = 'approved', decided_at = ? WHERE id = ? AND state = 'applying'",
             (now(), proposal_id))
         if cur.rowcount != 1:
             raise RuntimeError("proposal state changed during approval")
-        audit(self._conn, self.reviewer, "approve",
-              {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes,
-               "verified_reviewer": self.verified})
+        record: dict[str, Any] = {"proposal": proposal_id, "issue": row["issue_id"], "changes": changes,
+                                  "verified_reviewer": self.verified}
+        if self.signer is not None:
+            record.update(self.signer.audit())
+        if solo:
+            record["same_account"] = solo  # why one account was allowed to approve its agent's change
+        audit(self._conn, self.reviewer, "approve", record)
 
     def reject(self, proposal_id: str, reason: str = "", signature: str | None = None) -> dict:
         if self.signers:
