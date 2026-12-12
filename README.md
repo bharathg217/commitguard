@@ -7,7 +7,7 @@
 
 <!-- mcp-name: io.github.bharathg217/commitguard -->
 
-**Human approval for AI changes to GitHub Issues and Jira.**
+**Human approval for AI changes to GitHub Issues and Jira** (github.com, GitHub Enterprise Cloud and Server, Jira Cloud and Data Center).
 
 Your AI agent can read issues, comment and suggest changes. Reassigning, closing, re-dating or renaming an issue waits for a person, and a comment that could carry private content the agent read through CommitGuard waits for a person before going anywhere more public.
 
@@ -19,7 +19,7 @@ Your AI agent can read issues, comment and suggest changes. Reassigning, closing
 - **Proposals, not edits.** A change to owner, due date, status or title becomes a proposal with a rationale and evidence. The agent keeps working; a person approves or rejects later.
 - **Approval is checked against what the agent saw.** If the issue changed after the proposal (state, title, assignees, labels, Jira status), approval is refused. Neither GitHub nor Jira offers conditional issue updates, so a short window between the re-check and the write remains.
 - **Leak guard.** For 24 hours, CommitGuard remembers which private places (private repos, Jira projects, security levels, restricted comments) each agent has read through it. A comment that would go somewhere more public is held for a person; a new title written after a private read needs a signed-off acknowledgement. It sees only what the agent read through CommitGuard.
-- **Agent comments are inert.** On GitHub, agent text is posted inside a code block it can't close (runs of 64 or more backticks are refused, well under the 255 at which GitHub's parser stops counting), followed by a CommitGuard footer. GitHub renders nothing inside a code block: no images (which load on view and could carry data out), links, HTML, mentions or reference definitions. On Jira it's posted as a code block too. After an agent has read anything private, a comment containing a web address, `//` link, `mailto:`, `data:` or email address (checked with HTML entities decoded) is held even inside the same private place.
+- **Agent comments are inert.** On GitHub, agent text is posted inside a code block it can't close (runs of 64 or more backticks are refused, well under the 255 at which GitHub's parser stops counting), followed by a CommitGuard footer. GitHub renders nothing inside a code block: no images (which load on view and could carry data out), links, HTML, mentions or reference definitions. On Jira Cloud it's posted as a code block too, and on Jira Data Center inside a `{noformat}` block it can't close. After an agent has read anything private, a comment containing a web address, `//` link, `mailto:`, `data:` or email address (checked with HTML entities decoded) is held even inside the same private place.
 - **Comments are screened for bot commands.** Command lines (`/close`, `.deploy`, `!approve`, also behind quote or list markers), known bot triggers anywhere in the text (`/approve`, `/merge`...), invisible characters and full-width slashes are refused, because bots read the raw text whatever GitHub renders.
 - **Signed approvals (optional).** Decisions can require an SSH signature from a key that needs you to confirm a Touch ID, PIN or security-key prompt for every use. Each signature covers one decision, including any leak sign-off, on one proposal exactly as stored; it expires after 15 minutes and is retired after any failed attempt. The prompt doesn't show which proposal you're signing, so use the key only for CommitGuard and confirm only prompts you started yourself. A FIDO2 security key's signature records whether the key was touched; CommitGuard refuses one made without a touch.
 - **Batch approval.** One signature can approve up to 50 proposals you reviewed together (`commitguard approve --batch ID ID ... --sign-with KEY`). The signature names every proposal with its digest (batches need SSH signing; passkeys confirm one proposal each), and each proposal then goes through every check a single approval does. Proposals with a leak flag (held comments, titles written after a private read) are refused in a batch and need their own decision. One refusal doesn't stop the rest, and the result lists each proposal.
@@ -57,6 +57,18 @@ commitguard --db ~/commitguard-demo.db reject  p_xxxxxxxxxx --reviewer your-name
 
 The package is `commitguard-mcp` on PyPI; it installs `commitguard-server` and `commitguard`. (The unrelated `commitguard` package on PyPI is a git-hooks tool.)
 
+## Supported trackers
+
+| Tracker | Setting | Oldest version | Notes |
+|---|---|---|---|
+| GitHub.com, including GitHub Enterprise Cloud on github.com | default (`COMMITGUARD_GITHUB_API_URL` unset, or `https://api.github.com`) | n/a | |
+| GitHub Enterprise Cloud with data residency (GHE.com) | `COMMITGUARD_GITHUB_API_URL=https://api.SUBDOMAIN.ghe.com` | n/a | |
+| GitHub Enterprise Server | `COMMITGUARD_GITHUB_API_URL=https://HOST/api/v3` | 3.20 | 3.20 is the oldest release GitHub still supports (3.19 closed down on 9 December 2026). The endpoints CommitGuard uses are in the 3.20 REST docs, which support API version `2022-11-28` |
+| Jira Cloud | default (`COMMITGUARD_JIRA_FLAVOR` unset, or `cloud`) | n/a | REST v3, email + API token |
+| Jira Data Center (and Jira Server) | `COMMITGUARD_JIRA_FLAVOR=datacenter` | 10.3 | REST v2 with a personal access token. 10.3 LTS is the oldest Data Center release Atlassian still supports. The endpoints were checked against Atlassian's Jira Server REST reference (the 8.4 edition); personal access tokens need 8.14 or later. Jira Server is past its end of support |
+
+The self-hosted and data-residency trackers (GitHub Enterprise Server, GHE.com, Jira Data Center) have been tested against fakes that model their APIs, not against live servers. The fakes follow the vendors' current API documentation; report anything that behaves differently on your instance.
+
 ## Connect GitHub, Jira or both
 
 ```bash
@@ -73,6 +85,33 @@ commitguard-server
 Issue ids are `acme/app#42` on GitHub and `ENG-42` on Jira, and both route through one server. Use a separate account for the agent and for each reviewer: approval is refused when the reviewer's token belongs to the same account as the agent's (unless decisions are signed with a key that shows a person acted, see [One account for the agent and you](#one-account-for-the-agent-and-you)), and if the agent token's account can't be read (GitHub `/user`, Jira `/myself`), nothing is filed. The agent token must therefore be a user or bot-account token; GitHub App installation tokens aren't supported yet. The reviewer account needs triage access on GitHub, or assignee and label changes are silently dropped (CommitGuard detects this and doesn't record them as approved).
 
 On GitHub, owner is the assignee, status is open/closed plus a `status:` label, and due date is a `due:` label. On Jira, owner is the assignee (Jira Cloud account id), status moves through your workflow's transitions, and due date is the due date. Where your Jira plan has native transition approvals, use them for status too: Jira's workflow enforces them, not only on CommitGuard's path.
+
+### GitHub Enterprise Server and GHE.com
+
+```bash
+export COMMITGUARD_GITHUB_API_URL=https://ghes.example.com/api/v3   # or https://api.acme.ghe.com
+```
+
+The agent server and the reviewer (CLI or review-server) both read it. Only three shapes are accepted: `https://api.github.com`, `https://api.SUBDOMAIN.ghe.com` and `https://HOST[:PORT]/api/v3` with a DNS host name; plain `http`, user names or passwords in the URL, queries, fragments, percent-encoding and any other path are refused at start-up, because the token is sent there.
+
+The same `owner/repo#7` can exist on github.com and on your server, so CommitGuard names the host wherever it matters:
+
+- Leak-guard audiences include it (`github:github.com/acme/app`, `github:ghes.example.com/acme/app`). A "public" repository on GitHub Enterprise Server is visible to whoever can use that server, which isn't who can read a public repository on github.com, so it counts as one audience for the whole server (`github:ghes.example.com`), never as public: a comment carrying what the agent read there is held before it goes to github.com, or to a private repository on the server.
+- Account names include it for GitHub Enterprise Server and GHE.com (`github@ghes.example.com#octocat`), and approval is refused when the reviewer is set up for a different host from the one the proposal was filed on.
+
+### Jira Data Center
+
+```bash
+export COMMITGUARD_JIRA_FLAVOR=datacenter
+export COMMITGUARD_JIRA_URL=https://jira.example.com        # a context path is fine: https://example.com/jira
+export COMMITGUARD_JIRA_PROJECTS=ENG,OPS
+export COMMITGUARD_JIRA_TOKEN=...                         # a personal access token for the agent's account
+export COMMITGUARD_REVIEWER_JIRA_TOKEN=...                # the reviewer's personal access token (reviewer side only)
+```
+
+No email is needed: the token is sent as a Bearer token. The flavor is a setting, not detected from the server's `/serverInfo`: it decides how the token is sent and how agent text is made inert, so it shouldn't depend on what a server (or something pretending to be one) says about itself. With `datacenter`, `*.atlassian.net` sites are refused.
+
+On Data Center, owner is the assignee's user name (for example `priya.k`), set through Jira's assign endpoint; the account behind a token is its user key, which doesn't change when a user is renamed. Agent comments are posted as wiki markup inside a `{noformat}` block, which Jira shows as plain text (no macros such as `{html}` or `{iframe}`, links, images or formatting); text containing `{noformat` (any case, with spaces or parameters) is refused so it can't close the block, and so is `[~`, because Jira has looked for user mentions even inside `{noformat}` ([JRASERVER-28146](https://jira.atlassian.com/browse/JRASERVER-28146), closed as Won't Fix). Audiences name the host, port and context path (`jira:jira.example.com/ENG`), so two Jira sites are never one place. On Jira Service Management projects, and on projects whose type Jira doesn't report, a comment counts as visible to customers, and reading any comment there counts as reading a restricted one, because internal comments can't be told apart in the comment list.
 
 ## How approval works
 
@@ -131,9 +170,11 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 | `COMMITGUARD_AGENT_ID` | `default-agent` | Agent name for stdio, or HTTP without keys |
 | `COMMITGUARD_AGENT_KEYS` | none | HTTP: `name=<sha256 of key>,...`; each key is its own agent. Make one with `commitguard new-agent-key <name>` |
 | `COMMITGUARD_GITHUB_REPOS` / `COMMITGUARD_GITHUB_TOKEN` | none | Repository allowlist / agent token |
-| `COMMITGUARD_JIRA_URL` / `_PROJECTS` / `_EMAIL` / `_TOKEN` | none | Jira site, project allowlist, agent account |
+| `COMMITGUARD_GITHUB_API_URL` | `https://api.github.com` | GHE.com (`https://api.SUBDOMAIN.ghe.com`) or GitHub Enterprise Server (`https://HOST/api/v3`); agent and reviewer |
+| `COMMITGUARD_JIRA_URL` / `_PROJECTS` / `_EMAIL` / `_TOKEN` | none | Jira site, project allowlist, agent account (Data Center: no email, `_TOKEN` is a personal access token) |
+| `COMMITGUARD_JIRA_FLAVOR` | `cloud` | `cloud` or `datacenter` (Jira Data Center or Server); agent and reviewer |
 | `COMMITGUARD_REVIEWER_GITHUB_TOKEN` | none | Reviewer only (CLI or review-server), never the agent |
-| `COMMITGUARD_REVIEWER_JIRA_EMAIL` / `_TOKEN` | none | Reviewer only |
+| `COMMITGUARD_REVIEWER_JIRA_EMAIL` / `_TOKEN` | none | Reviewer only (Data Center: just `_TOKEN`) |
 | `COMMITGUARD_APPROVAL_SIGNERS` | none | An ssh `allowed_signers` file; when set, every decision must be signed |
 | `COMMITGUARD_TOUCH_KEYS` | none | Fingerprints (`SHA256:...`, comma-separated) of signing keys you declare need a person for every signature; lets one account approve its own agent's proposals ([details](#one-account-for-the-agent-and-you)) |
 | `COMMITGUARD_PASSKEYS` | none | review-server: the allowed-passkeys file; turns on the passkey review page (needs the `passkeys` extra) |
@@ -158,7 +199,10 @@ FIDES's own worked example is an issue-triage agent with confidentiality labels,
 - A comment can still trigger automation CommitGuard doesn't know about. Review bots and Jira Automation rules that act on comment text, and add their triggers to `COMMITGUARD_COMMENT_TRIGGERS`.
 - The queue is SQLite: fine for one broker, not for multi-instance hosting. Postgres is planned.
 - Passkeys: run one review-server process (challenges and sessions live in its memory); synced passkeys have no sign counter to check; a passkey created by software can claim user verification, so enrollment is only as safe as write access to the credentials folder ([details](docs/PASSKEYS.md)). The container image doesn't include the passkeys extra yet.
-- Not yet: creating issues, labels and milestones beyond the conventions above, GitHub Projects fields, Jira custom fields, GitHub Enterprise Server, Jira Data Center.
+- GitHub Enterprise Server, GHE.com and Jira Data Center are tested against fakes, not live servers (see [Supported trackers](#supported-trackers)). Agent comments on GitHub Enterprise Server and GHE.com assume they render Markdown as github.com does (the code block CommitGuard relies on is GitHub Flavored Markdown on all of them).
+- One server talks to one GitHub host and one Jira site. Jira Cloud account ids are the same on every Atlassian site, so for Jira Cloud the check that a reviewer is set up for the proposal's tracker can't tell two Cloud sites apart; point the agent and the reviewer at the same `COMMITGUARD_JIRA_URL`.
+- On GitHub Enterprise Server, reading a "public" repository and then commenting in a private one on the same server is held, although everyone who can read the private repository can read the public one: the leak guard errs towards holding.
+- Not yet: creating issues, labels and milestones beyond the conventions above, GitHub Projects fields, Jira custom fields.
 
 ## More
 

@@ -47,13 +47,15 @@ bharath ecdsa-sha2-nistp256 AAAA...your-public-key...
 # Agent-facing server: holds the AGENT tracker token
 export COMMITGUARD_DB=/srv/commitguard/commitguard.db
 export COMMITGUARD_BACKEND=github,jira          # with the GitHub and Jira variables from the README
+# GitHub Enterprise Server / GHE.com: COMMITGUARD_GITHUB_API_URL; Jira Data Center: COMMITGUARD_JIRA_FLAVOR=datacenter.
+# Set them the same for both processes below: approval is refused if the reviewer points at another host or site.
 export COMMITGUARD_TRANSPORT=streamable-http HOST=127.0.0.1 PORT=8080
 export COMMITGUARD_AGENT_KEYS="claude-code=<hash>,ci-bot=<hash>"   # from: commitguard new-agent-key <name>
 commitguard-server
 
 # Reviewer process: holds the REVIEWER tracker token, accepts only signed decisions
 export COMMITGUARD_APPROVAL_SIGNERS=/srv/commitguard/allowed_signers
-export COMMITGUARD_REVIEWER_GITHUB_TOKEN=...    # and/or COMMITGUARD_REVIEWER_JIRA_EMAIL / _TOKEN
+export COMMITGUARD_REVIEWER_GITHUB_TOKEN=...    # and/or COMMITGUARD_REVIEWER_JIRA_EMAIL / _TOKEN (Data Center: _TOKEN only, a PAT)
 REVIEW_HOST=127.0.0.1 commitguard --db /srv/commitguard/commitguard.db review-server --port 8090
 ```
 

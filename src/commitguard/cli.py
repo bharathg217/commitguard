@@ -13,7 +13,8 @@
 Local mode works on the database directly with this machine's reviewer token. With
 --remote, decisions go to a review-server that holds the token; this machine needs only
 the signing key (with COMMITGUARD_APPROVAL_SIGNERS set there, nothing else can approve).
-With the GitHub backend the reviewer is the owner of COMMITGUARD_REVIEWER_GITHUB_TOKEN;
+With the GitHub backend the reviewer is the owner of COMMITGUARD_REVIEWER_GITHUB_TOKEN
+(on the host named by COMMITGUARD_GITHUB_API_URL, the same setting the agent side uses);
 --reviewer is ignored in favour of that verified identity.
 """
 
@@ -53,12 +54,14 @@ def reviewer_tracker(conn):
     github = jira = None
     if "github" in names:
         github = GitHubReviewerTracker(os.environ.get("COMMITGUARD_REVIEWER_GITHUB_TOKEN", ""),
-                                       os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","))
+                                       os.environ.get("COMMITGUARD_GITHUB_REPOS", "").split(","),
+                                       api_url=os.environ.get("COMMITGUARD_GITHUB_API_URL"))
     if "jira" in names:
         jira = JiraReviewerTracker(os.environ.get("COMMITGUARD_JIRA_URL", ""),
                                    os.environ.get("COMMITGUARD_REVIEWER_JIRA_EMAIL", ""),
                                    os.environ.get("COMMITGUARD_REVIEWER_JIRA_TOKEN", ""),
-                                   os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","))
+                                   os.environ.get("COMMITGUARD_JIRA_PROJECTS", "").split(","),
+                                   flavor=os.environ.get("COMMITGUARD_JIRA_FLAVOR", "cloud"))
     return RoutedReviewerTracker(github=github, jira=jira)
 
 

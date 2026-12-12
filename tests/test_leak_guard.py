@@ -71,7 +71,7 @@ def test_private_read_then_public_comment_is_held_not_posted(tmp_path):
     a = gh_agent(tmp_path)
     a.get("acme/secret#3")
     res = a.comment("acme/app#1", "FYI: SECRET roadmap: acquire Initech", "r1")
-    assert res["state"] == "held" and "github:acme/secret" in res["note"]
+    assert res["state"] == "held" and "github:github.com/acme/secret" in res["note"]
     assert posts() == []
     [p] = a.my_proposals("pending")
     assert "Initech" not in str(p) and "held comment" in p["changes"]["comment"]  # never echoed back
@@ -173,7 +173,7 @@ def test_visibility_is_rechecked_after_the_ttl(tmp_path, monkeypatch):
         assert t.repo_audience("acme", "app") == "public"  # cached
         clock = trackers.time.monotonic() + trackers.VISIBILITY_TTL_SECONDS + 1
         monkeypatch.setattr(trackers.time, "monotonic", lambda: clock)
-        assert t.repo_audience("acme", "app") == "github:acme/app"
+        assert t.repo_audience("acme", "app") == "github:github.com/acme/app"
     finally:
         VISIBILITY["acme/app"] = False
 

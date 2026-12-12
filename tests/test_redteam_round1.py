@@ -184,7 +184,7 @@ def test_title_written_after_a_private_read_needs_explicit_acknowledgement(tmp_p
     a.propose("acme/app#1", {"title": "Typo in README (acquiring Initech Q1)"}, "typo", ["e"], "r1")
     r = ReviewerClient(conn, GitHubReviewerTracker("rt", ["acme/app", "acme/secret"], http_cls=FakeGH), "x")
     [p] = r.pending()
-    assert p["leak_sources"] == ["github:acme/secret"]
+    assert p["leak_sources"] == ["github:github.com/acme/secret"]
     with pytest.raises(PermissionError, match="allow-leak"):
         r.approve(p["id"])
     assert not [s for s in FakeGH.sent if s[0] == "PATCH"]

@@ -25,7 +25,9 @@ Editors start the server without your shell's PATH set-up, so if a config below 
 | `COMMITGUARD_AGENT_ID` | `my-assistant` | Who the agent is, in logs, comments and proposals |
 | `COMMITGUARD_BACKEND` | `github`, `jira` or `github,jira` | Leave unset for the demo tracker |
 | `COMMITGUARD_GITHUB_REPOS`, `COMMITGUARD_GITHUB_TOKEN` | `acme/app` | Only with GitHub (see the README) |
+| `COMMITGUARD_GITHUB_API_URL` | `https://ghes.example.com/api/v3` | Only for GitHub Enterprise Server or GHE.com |
 | `COMMITGUARD_JIRA_URL`, `_PROJECTS`, `_EMAIL`, `_TOKEN` | `https://acme.atlassian.net`, `ENG` | Only with Jira (see the README) |
+| `COMMITGUARD_JIRA_FLAVOR` | `datacenter` | Only for Jira Data Center or Server (no `_EMAIL`; `_TOKEN` is a personal access token) |
 
 ## 3. Client configs
 

@@ -1,12 +1,20 @@
-"""Jira Cloud agent-side adapter: read, search and comment. Nothing else.
+"""Jira agent-side adapter (Jira Cloud and Jira Data Center): read, search and comment.
+Nothing else.
 
 Issue ids are Jira keys (``ENG-42``). The agent token's power is cut down here, in
 CommitGuard, not by Jira: every request is checked against a fixed method + path
 allowlist before it is sent, redirects are never followed, and search is always
 scoped to the allowlisted projects however the agent phrases its query.
 
-Owner values are Jira Cloud account ids (Jira Cloud has no usernames); the display
-name is returned alongside as ``owner_name`` for people to read.
+Two flavors, chosen with ``COMMITGUARD_JIRA_FLAVOR`` (never detected from the server):
+
+* ``cloud`` (default): REST v3, ``/search/jql``, comments in ADF, accounts by accountId,
+  email + API token. Owner values are account ids (Jira Cloud has no usernames).
+* ``datacenter``: Jira Data Center / Server, REST v2, ``/search``, comments as wiki markup
+  (agent text inside a ``{noformat}`` block it can't close), accounts by user name (owner)
+  and user key (identity), a personal access token sent as a Bearer token.
+
+The display name is returned alongside as ``owner_name`` for people to read.
 """
 
 from __future__ import annotations
@@ -15,12 +23,13 @@ import base64
 import json
 import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from .trackers import PUBLIC, STATUSES, ApplyUncertain, _NoRedirect, fingerprint
+from .trackers import _HOSTNAME, PUBLIC, STATUSES, ApplyUncertain, _NoRedirect, fingerprint
 
 JIRA_KEY = re.compile(r"^(?P<project>[A-Z][A-Z0-9_]{0,9})-(?P<num>[1-9][0-9]{0,9})$", re.ASCII)
 _PROJECT = re.compile(r"^[A-Z][A-Z0-9_]{0,9}$", re.ASCII)
@@ -34,6 +43,64 @@ JIRA_AGENT_ALLOW = [
     ("GET", re.compile(rf"{_API}/myself")),  # the agent token's identity, so it can never approve itself
     ("POST", re.compile(rf"{_API}/issue/{_KEY_PATH}/comment", re.ASCII)),
 ]
+
+_DC_API = "/rest/api/2"
+CLOUD, DATACENTER = "cloud", "datacenter"
+FLAVORS = (CLOUD, DATACENTER)
+
+JIRA_DC_AGENT_ALLOW = [
+    ("GET", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}", re.ASCII)),
+    ("GET", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}/comment", re.ASCII)),
+    ("GET", re.compile(rf"{_DC_API}/search")),
+    ("GET", re.compile(rf"{_DC_API}/myself")),  # the agent token's identity, so it can never approve itself
+    ("POST", re.compile(rf"{_DC_API}/issue/{_KEY_PATH}/comment", re.ASCII)),
+]
+
+
+def jira_flavor(value: str | None) -> str:
+    """COMMITGUARD_JIRA_FLAVOR: ``cloud`` (default) or ``datacenter`` (also for Jira Server).
+
+    Explicit on purpose. The flavor decides how the token is sent and how agent text is
+    made inert, so it must not depend on what the server says about itself
+    (``/serverInfo``): a proxy or a misdirected site URL could answer anything."""
+    flavor = (value or CLOUD).strip().lower()
+    if flavor == "server":
+        flavor = DATACENTER
+    if flavor not in FLAVORS:
+        raise ValueError("COMMITGUARD_JIRA_FLAVOR must be cloud or datacenter")
+    return flavor
+
+
+_CONTEXT_PATH = re.compile(r"(?:/[A-Za-z0-9_~-][A-Za-z0-9._~-]{0,63}){0,4}", re.ASCII)
+
+
+def _dc_site(base: str) -> str:
+    """A Jira Data Center site: https, a DNS host, an optional port and an optional context
+    path (``https://jira.corp/jira``). Nothing else: no credentials, query, fragment,
+    percent-encoding or dot segments."""
+    raw = (base or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9.:/_~-]+", raw, re.ASCII):
+        raise ValueError("the Jira Data Center URL may contain only letters, digits and . : / _ ~ - "
+                         "(no credentials, query, fragment, spaces or escapes)")
+    parsed = urllib.parse.urlsplit(raw)
+    if parsed.scheme != "https":
+        raise ValueError("the Jira Data Center URL must be https")
+    host = (parsed.hostname or "").lower()
+    if not _HOSTNAME.fullmatch(host):
+        raise ValueError("the Jira Data Center URL needs a DNS host name")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("the Jira Data Center URL has an invalid port") from None
+    if parsed.netloc.lower() not in (host, f"{host}:{port}") or (port is not None and not 1 <= port <= 65535):
+        raise ValueError("the Jira Data Center URL has an unexpected host part")
+    if host.endswith((".atlassian.net", ".jira.com", ".jira-dev.com")):
+        raise ValueError("that is a Jira Cloud site: set COMMITGUARD_JIRA_FLAVOR=cloud")
+    path = parsed.path.rstrip("/")
+    if not _CONTEXT_PATH.fullmatch(path) or "/rest" in path.lower():
+        raise ValueError("the Jira Data Center URL may have a context path like /jira, and nothing more")
+    netloc = host if port in (None, 443) else f"{host}:{port}"
+    return f"https://{netloc}{path}"
 
 _OPENER = urllib.request.build_opener(_NoRedirect)
 
@@ -50,9 +117,22 @@ def parse_jira_key(issue_id: str) -> tuple[str, int]:
 
 
 class JiraHTTP:
-    """Minimal Jira Cloud REST client with an explicit method + path allowlist."""
+    """Minimal Jira REST client with an explicit method + path allowlist.
 
-    def __init__(self, base: str, email: str, token: str, allow: list[tuple[str, re.Pattern]]):
+    Cloud: email + API token (Basic). Data Center: a personal access token (Bearer;
+    Jira 8.14 and later), and the site may have a context path."""
+
+    def __init__(self, base: str, email: str, token: str, allow: list[tuple[str, re.Pattern]],
+                 flavor: str = CLOUD):
+        if flavor == DATACENTER:
+            if not token:
+                raise ValueError("a Jira Data Center personal access token is required")
+            if not re.fullmatch(r"[\x21-\x7e]+", token):
+                raise ValueError("the Jira personal access token has unexpected characters")
+            self._base = _dc_site(base)
+            self._auth = f"Bearer {token}"
+            self._allow = allow
+            return
         if not email or not token:
             raise ValueError("a Jira account email and API token are required")
         parsed = urllib.parse.urlsplit(base or "")
@@ -162,28 +242,69 @@ def adf_agent_comment(body: str, footer: str) -> dict:
         {"type": "paragraph", "content": [{"type": "text", "text": footer}]}]}
 
 
+# Jira wiki markup (Data Center comments). Agent text goes inside a {noformat} block,
+# which Jira shows as literal text: no macros ({html}, {iframe}...), links, images or
+# formatting. The block ends at the first "{noformat}", so agent text may not contain the
+# macro name at all (any case, with or without parameters). Mentions are found in the raw
+# text even inside {noformat} (Atlassian JRASERVER-28146, closed Won't Fix), so "[~" is
+# refused too.
+_NOFORMAT = re.compile(r"\{\s*noformat", re.IGNORECASE)
+_WIKI_MENTION = re.compile(r"\[\s*~")
+
+
+def check_wiki_comment(body: str) -> None:
+    """Refuse agent text that could leave a {noformat} block or ping someone on Jira Data
+    Center. Checked on the text as written and with compatibility forms folded (NFKC), and
+    with invisible characters removed."""
+    folded = unicodedata.normalize("NFKC", body)
+    for text in (body, folded, "".join(c for c in folded if unicodedata.category(c) not in ("Mn", "Cf"))):
+        if _NOFORMAT.search(text):
+            raise ValueError("comments to Jira Data Center can't contain '{noformat'; rephrase it")
+        if _WIKI_MENTION.search(text):
+            raise ValueError("comments to Jira Data Center can't contain '[~' (a user mention); rephrase it")
+
+
+def wiki_footer(text: str) -> str:
+    """Footer text outside the {noformat} block: letters, digits and plain punctuation only,
+    so a reviewer's display name can't add markup, links or mentions."""
+    return re.sub(r"[^A-Za-z0-9._() ,-]", "", text)[:160].strip()
+
+
+def wiki_agent_comment(body: str, footer: str) -> str:
+    check_wiki_comment(body)  # prepare_comment-level refusal also happens earlier, in the client
+    return "{noformat}\n" + body + "\n{noformat}\n" + wiki_footer(footer)
+
+
 _FIELDS = "summary,assignee,duedate,status,project,security"
+# User names and keys as CommitGuard accepts them from Jira Data Center: no separators
+# that would let one value read as two (",", "#", ":") and no spaces.
+_DC_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,254}", re.ASCII)
 
 
-def _jira_issue(raw: dict, site: str) -> dict:
+def _jira_issue(raw: dict, site: str, label_site: str | None = None, dc: bool = False) -> dict:
     f = raw.get("fields") or {}
     assignee = f.get("assignee") or {}
     project = parse_jira_key(raw["key"])[0]
-    host = urllib.parse.urlsplit(site).hostname
+    host = label_site or urllib.parse.urlsplit(site).hostname
     label = f"jira:{host}/{project}"
     security = (f.get("security") or {}).get("id")
     if security:
         label += f"#security={security}"  # an issue security level narrows who can read it
-    service_desk = (f.get("project") or {}).get("projectTypeKey") == "service_desk"
+    project_type = (f.get("project") or {}).get("projectTypeKey")
+    service_desk = project_type == "service_desk"
+    if dc and not project_type:
+        service_desk = True  # can't tell whether customers see comments here: assume they do
+    owner = assignee.get("name") if dc else assignee.get("accountId")
+    owner_id = (assignee.get("key") or assignee.get("name")) if dc else assignee.get("accountId")
     return {
         "id": raw["key"],
         "title": f.get("summary", ""),
-        "owner": assignee.get("accountId"),
+        "owner": owner,
         "owner_name": assignee.get("displayName"),
         "due_date": f.get("duedate"),
         "status": jira_status(f.get("status")),
         "url": f"{site}/browse/{raw['key']}",
-        "fingerprint": fingerprint((f.get("status") or {}).get("id"), assignee.get("accountId"),
+        "fingerprint": fingerprint((f.get("status") or {}).get("id"), owner_id,
                                    f.get("duedate"), f.get("summary"), security),
         "read_audiences": [label],
         # Comments added through the REST API on a service-management project can be
@@ -195,15 +316,29 @@ def _jira_issue(raw: dict, site: str) -> dict:
 class JiraAgentTracker:
     """Read and comment on issues in an allowlisted set of Jira projects."""
 
-    def __init__(self, base: str, email: str, token: str, projects: list[str], http_cls=JiraHTTP):
+    def __init__(self, base: str, email: str, token: str, projects: list[str], http_cls=JiraHTTP,
+                 flavor: str = CLOUD):
         self._projects = {p.strip().upper() for p in projects if p.strip()}
         if not self._projects:
             raise ValueError("set COMMITGUARD_JIRA_PROJECTS to the project keys the agent may use")
         for p in self._projects:
             if not _PROJECT.fullmatch(p):
                 raise ValueError(f"invalid Jira project key in allowlist: {p}")
-        self._http = http_cls(base, email, token, JIRA_AGENT_ALLOW)
+        self._flavor = jira_flavor(flavor)
+        self._dc = self._flavor == DATACENTER
+        self._api = _DC_API if self._dc else _API
+        self._http = self._make_http(http_cls, base, email, token,
+                                     JIRA_DC_AGENT_ALLOW if self._dc else JIRA_AGENT_ALLOW)
         self._site = self._http._base
+        parsed = urllib.parse.urlsplit(self._site)
+        # Data Center: the label names host, port and context path, so two Jira sites on one
+        # host are two places. Cloud keeps the bare host name it always used.
+        self._label_site = f"{parsed.netloc}{parsed.path}" if self._dc else parsed.hostname
+
+    def _make_http(self, http_cls, base: str, email: str, token: str, allow):
+        if self._dc:
+            return http_cls(base, email, token, allow, flavor=DATACENTER)
+        return http_cls(base, email, token, allow)
 
     def _check(self, issue_id: str) -> str:
         project, num = parse_jira_key(issue_id)
@@ -215,16 +350,31 @@ class JiraAgentTracker:
         """Jira projects are never treated as public: who can read one is set in Jira.
         (Issues carry a finer label, with any security level, in read_audiences.)"""
         project, _ = parse_jira_key(self._check(issue_id))
-        return f"jira:{urllib.parse.urlsplit(self._site).hostname}/{project}"
+        return f"jira:{self._label_site}/{project}"
+
+    def _principal_of(self, me: dict) -> str | None:
+        if not self._dc:
+            return f"jira:{me['accountId']}" if me.get("accountId") else None
+        # The user key never changes when a user is renamed; older sites may only give a name.
+        ident = str(me.get("key") or me.get("name") or "")
+        return f"jira@{self._label_site}#{ident.lower()}" if _DC_USER.fullmatch(ident) else None
 
     def principal(self) -> str | None:
         if getattr(self, "_principal", None) is None:  # a failed lookup is retried, never cached
             try:
-                me = self._http.request("GET", f"{_API}/myself") or {}
+                me = self._http.request("GET", f"{self._api}/myself") or {}
             except (RuntimeError, PermissionError):
                 me = {}
-            self._principal = f"jira:{me['accountId']}" if me.get("accountId") else None
+            self._principal = self._principal_of(me)
         return self._principal
+
+    def check_comment(self, issue_id: str, body: str) -> None:
+        """Tracker-specific refusals, before anything is posted or held."""
+        if self._dc:
+            check_wiki_comment(body)
+
+    def _issue(self, raw: dict) -> dict:
+        return _jira_issue(raw, self._site, self._label_site, self._dc)
 
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
@@ -237,31 +387,37 @@ class JiraAgentTracker:
             clauses.append(_STATUS_JQL[status])
         jql = " AND ".join(clauses) + " ORDER BY updated DESC"
         qs = urllib.parse.urlencode({"jql": jql, "maxResults": limit, "fields": _FIELDS})
-        res = self._http.request("GET", f"{_API}/search/jql?{qs}") or {"issues": []}
+        endpoint = "search" if self._dc else "search/jql"
+        res = self._http.request("GET", f"{self._api}/{endpoint}?{qs}") or {"issues": []}
         out = []
         for raw in res.get("issues", []):
             key = str(raw.get("key", ""))
             if not is_jira_key(key) or parse_jira_key(key)[0] not in self._projects:
                 continue  # never return anything outside the allowlist, whatever the API sent
-            out.append(_jira_issue(raw, self._site))
+            out.append(self._issue(raw))
             if len(out) >= limit:
                 break
         return out
 
     def get(self, issue_id: str) -> dict | None:
         key = self._check(issue_id)
-        raw = self._http.request("GET", f"{_API}/issue/{key}?fields={_FIELDS},description")
+        raw = self._http.request("GET", f"{self._api}/issue/{key}?fields={_FIELDS},description")
         if raw is None or raw.get("key") != key:
             return None  # a moved issue answers under its new key: treat as not found
-        issue = _jira_issue(raw, self._site)
+        issue = self._issue(raw)
         issue["body"] = adf_text((raw.get("fields") or {}).get("description")).strip()
-        res = self._http.request("GET", f"{_API}/issue/{key}/comment?orderBy=-created&maxResults=50") or {}
+        res = self._http.request("GET", f"{self._api}/issue/{key}/comment?orderBy=-created&maxResults=50") or {}
         comments = list(reversed(res.get("comments", [])))
-        if any(c.get("visibility") or c.get("jsdPublic") is False for c in comments):
+        restricted = any(c.get("visibility") or c.get("jsdPublic") is False for c in comments)
+        if self._dc and comments and issue["comment_audience"] == PUBLIC:
+            # Jira Service Management Data Center marks internal comments with a comment
+            # property the issue's comment list doesn't show: assume any may be internal.
+            restricted = True
+        if restricted:
             # Restricted (role/group) or internal service-desk comments: narrower still.
             issue["read_audiences"] = issue["read_audiences"] + [issue["read_audiences"][0] + "#restricted"]
         issue["comments"] = [{"author": (c.get("author") or {}).get("displayName"),
-                              "author_id": (c.get("author") or {}).get("accountId"),
+                              "author_id": self._author_id(c.get("author") or {}),
                               "body": adf_text(c.get("body")).strip(), "created_at": c.get("created")}
                              for c in comments]
         total = int(res.get("total") or len(comments))
@@ -269,10 +425,15 @@ class JiraAgentTracker:
             issue["comments_note"] = f"showing the newest {len(comments)} of {total} comments"
         return issue
 
+    def _author_id(self, author: dict) -> str | None:
+        return (author.get("key") or author.get("name")) if self._dc else author.get("accountId")
+
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         key = self._check(issue_id)
-        res = self._http.request("POST", f"{_API}/issue/{key}/comment",
-                                 {"body": adf_agent_comment(body, f"Posted by agent {agent_id} via CommitGuard")})
+        footer = f"Posted by agent {agent_id} via CommitGuard"
+        payload: dict[str, Any] = {"body": wiki_agent_comment(body, footer) if self._dc
+                                   else adf_agent_comment(body, footer)}
+        res = self._http.request("POST", f"{self._api}/issue/{key}/comment", payload)
         if not res or "id" not in res:
             raise RuntimeError("Jira did not confirm the comment")
         return {"comment_id": str(res["id"]), "issue_id": key, "url": f"{self._site}/browse/{key}"}
@@ -314,6 +475,11 @@ class RoutedAgentTracker:
         if any(p is None for p in found):  # all identities known, or none: never a partial set
             return None
         return ",".join(sorted(p for p in found if p)) or None
+
+    def check_comment(self, issue_id: str, body: str) -> None:
+        fn = getattr(self._pick(issue_id), "check_comment", None)
+        if fn is not None:
+            fn(issue_id, body)
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:
         return self._pick(issue_id).comment(issue_id, body, agent_id)
