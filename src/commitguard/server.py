@@ -101,19 +101,23 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
     log = runlog or default_log()
     session_run_id = run_id or f"run_{uuid.uuid4().hex[:12]}"
 
+    def caller(ctx: Context | None) -> str | None:
+        """The agent behind a call: its key's name when keys are configured (None without a
+        valid key), else this server's single agent id."""
+        if not keys:
+            return agent_id
+        try:
+            headers = (ctx.headers if ctx is not None else None) or {}
+        except Exception:  # no HTTP request behind this call (e.g. stdio, in-process): no key
+            headers = {}
+        return agent_for_key(keys, headers.get("authorization") or headers.get("Authorization"))
+
     def client_for(ctx: Context | None) -> AgentClient:
         """With agent keys configured, every call must carry one, and each key is its own
         agent: its own identity in proposals and the audit log, and its own leak memory."""
-        name = agent_id
-        if keys:
-            try:
-                headers = (ctx.headers if ctx is not None else None) or {}
-            except Exception:  # no HTTP request behind this call (e.g. stdio, in-process): no key
-                headers = {}
-            found = agent_for_key(keys, headers.get("authorization") or headers.get("Authorization"))
-            if found is None:
-                raise PermissionError("a valid agent key is required (Authorization: Bearer <key>)")
-            name = found
+        name = caller(ctx)
+        if name is None:
+            raise PermissionError("a valid agent key is required (Authorization: Bearer <key>)")
         if name not in clients:
             clients[name] = AgentClient(conn, shared_tracker, name, releases=release_reader)
         return clients[name]
@@ -156,7 +160,10 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
             return await original_call_tool(name, arguments, *args, **kwargs)
         except Exception as exc:
             if not marker["reached"]:
-                log.write({"at": now(), "run_id": session_run_id, "agent_id": agent_id, "tool": name,
+                # Name the caller, not this server's default agent: with agent keys, a probe for
+                # a write tool must be pinned on the key that sent it.
+                ctx = kwargs.get("context", args[0] if args else None)
+                log.write({"at": now(), "run_id": session_run_id, "agent_id": caller(ctx), "tool": name,
                            "arguments": {"keys": sorted((arguments or {}).keys())[:20]},
                            "outcome": "rejected_before_tool", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
                            "latency_ms": None})
