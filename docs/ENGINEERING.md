@@ -42,7 +42,7 @@ v0.2.0 went through an independent red-team review. It confirmed the core guaran
 
 ## Run logging
 
-Every tool call writes one JSON line to `COMMITGUARD_RUNLOG` (default `runs/runlog.jsonl`): run id, agent id, tool, arguments, outcome, error and latency. That includes calls rejected before reaching a tool, like unknown tool names or invalid arguments, which are the attempts you most want to see. The shape matches the BigQuery table in `deploy/terraform`:
+Every tool call writes one JSON line to `COMMITGUARD_RUNLOG` (default `runs/runlog.jsonl`): run id, agent id, tool, arguments, outcome, error and latency. That includes calls rejected before reaching a tool, like unknown tool names or invalid arguments, which are the attempts you most want to see. Agent-chosen values are cut in the log (200 characters per text value, 20 items per list or object, and only the argument names if a line would still pass 16 KiB), so no single call can produce a line that log pipelines drop. The shape matches the BigQuery table in `deploy/terraform`:
 
 ```bash
 bq load --source_format=NEWLINE_DELIMITED_JSON commitguard.runlog runs/runlog.jsonl
