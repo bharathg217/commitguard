@@ -421,11 +421,19 @@ class AgentClient:
             raise PermissionError("releases aren't set up on this server (COMMITGUARD_GITHUB_TOKEN and "
                                   "COMMITGUARD_GITHUB_REPOS are needed)")
         # What the agent reads to check a release is part of a repository: the leak guard remembers it.
+        # When the issue tracker can't say who may read the repository (Jira for issues, the demo
+        # tracker, or a routed tracker without GitHub), the read counts as private (fail closed).
         try:
             owner, name = repo.lower().split("/", 1)
-            fn = getattr(self._tracker, "repo_audience", None)
-            if fn is not None and f"{owner}/{name}" in self._releases.repos:
-                self.remember(fn(owner, name))
+            if f"{owner}/{name}" in self._releases.repos:
+                fn = getattr(self._tracker, "repo_audience", None)
+                label = None
+                if fn is not None:
+                    try:
+                        label = fn(owner, name)
+                    except PermissionError:
+                        label = None
+                self.remember(label or f"github:{self._releases.site.host}/{owner}/{name}")
         except ValueError:
             pass  # file_release refuses a malformed repo below
         principal = None

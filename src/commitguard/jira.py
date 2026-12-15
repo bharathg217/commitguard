@@ -470,6 +470,12 @@ class RoutedAgentTracker:
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
 
+    def repo_audience(self, owner: str, repo: str) -> str:
+        """Who can read a GitHub repository (for release reads); only the GitHub side can say."""
+        if self._github is None:
+            raise PermissionError("GitHub is not configured on this server")
+        return str(self._github.repo_audience(owner, repo))
+
     def principal(self) -> str | None:
         found = [t.principal() for t in (self._github, self._jira) if t is not None]
         if any(p is None for p in found):  # all identities known, or none: never a partial set
