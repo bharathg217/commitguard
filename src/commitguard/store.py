@@ -363,7 +363,15 @@ class AgentClient:
             sources = private_reads  # a link is a way out, even inside the same private place
         if sources:
             return self._hold_comment(issue["id"], body, target, sources, run_id)
-        result = self._tracker.comment(issue["id"], body, self.agent_id)
+        try:
+            result = self._tracker.comment(issue["id"], body, self.agent_id)
+        except Exception as exc:
+            # A timeout, a 5xx or an unreadable answer: the comment may be on the issue anyway,
+            # so the audit log must hold it. Only the error's type: its text isn't ours.
+            audit(self._conn, f"agent:{self.agent_id}", "comment_unconfirmed",
+                  {"issue": issue["id"], "run": run_id, "body": body, "error": type(exc).__name__})
+            self._conn.commit()
+            raise
         audit(self._conn, f"agent:{self.agent_id}", "comment",
               {"issue": issue["id"], "run": run_id, "body": body, **result})
         self._conn.commit()
