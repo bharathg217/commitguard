@@ -378,6 +378,17 @@ def field_matches(field: str, wanted: Any, current: Any) -> bool:
     return field == "status" and wanted in ("done", "closed") and current in ("done", "closed")
 
 
+def approved_comment(comment: dict, text: str) -> bool:
+    """Is this the comment an approval posts: the whole text, with the approval's attribution?
+    The attribution is the last line (GitHub, Jira) or the author (local demo). An agent's own
+    comment can hold the same text, but never that last line: its own footer follows its text."""
+    body = str(comment.get("body") or "").rstrip()
+    if str(comment.get("author") or "").startswith("agent:approved-by:"):
+        return body == text
+    head, _, footer = body.rpartition("\n")
+    return "approved by " in footer and f"\n{text}\n" in f"\n{head}\n"
+
+
 class SqliteReviewerTracker(SqliteAgentTracker):
     def identity(self) -> str | None:
         return None
@@ -924,8 +935,9 @@ class ReviewerClient:
         self._check_same_tracker(row)  # never judge a proposal by an issue on another host
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
-        posted = [str(c.get("body", "")) for c in current.get("comments", [])]
-        landed = {f: (any(v[:200] in b for b in posted) if f == "comment" else field_matches(f, v, current.get(f)))
+        posted = current.get("comments", [])
+        landed = {f: (any(approved_comment(c, v) for c in posted) if f == "comment"
+                      else field_matches(f, v, current.get(f)))
                   for f, v in changes.items()}
         applied = all(landed.values())
         if any(landed.values()) and not applied:
