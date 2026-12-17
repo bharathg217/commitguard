@@ -217,6 +217,10 @@ class GitHubHTTP:
     def __init__(self, token: str, allow: list[tuple[str, re.Pattern]], base: str = DEFAULT_GITHUB_API):
         if not token:
             raise ValueError("a GitHub token is required")
+        if not re.fullmatch(r"[\x21-\x7e]+", token):
+            # Python's HTTP client quotes a bad header in its error, token included, and that
+            # error would reach the agent and the run log. Never echo the value here either.
+            raise ValueError("the GitHub token has unexpected characters (a line break or space around it?)")
         self._token = token
         self._allow = allow
         parsed = urllib.parse.urlsplit(base)
