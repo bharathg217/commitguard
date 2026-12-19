@@ -470,6 +470,11 @@ class RoutedAgentTracker:
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
 
+    def repo_audience(self, owner: str, repo: str) -> str | None:
+        """Who can read a GitHub repository (for what propose_release reads), or None when
+        GitHub isn't configured here: the caller then counts the read as private."""
+        return self._github.repo_audience(owner, repo) if self._github is not None else None
+
     def principal(self) -> str | None:
         found = [t.principal() for t in (self._github, self._jira) if t is not None]
         if any(p is None for p in found):  # all identities known, or none: never a partial set

@@ -423,9 +423,12 @@ class AgentClient:
         # What the agent reads to check a release is part of a repository: the leak guard remembers it.
         try:
             owner, name = repo.lower().split("/", 1)
-            fn = getattr(self._tracker, "repo_audience", None)
-            if fn is not None and f"{owner}/{name}" in self._releases.repos:
-                self.remember(fn(owner, name))
+            if f"{owner}/{name}" in self._releases.repos:
+                fn = getattr(self._tracker, "repo_audience", None)
+                label = fn(owner, name) if fn is not None else None
+                # No GitHub tracker to ask (a Jira-only server): count the read as private (fail closed).
+                host = getattr(getattr(self._releases, "site", None), "host", None) or "github.com"
+                self.remember(label or f"github:{host}/{owner}/{name}")
         except ValueError:
             pass  # file_release refuses a malformed repo below
         principal = None
