@@ -26,6 +26,7 @@ from .store import audit, now
 from .trackers import (
     _NAME,
     AGENT_ALLOW,
+    PUBLIC,
     ApplyUncertain,
     GitHubAgentTracker,
     GitHubHTTP,
@@ -745,6 +746,12 @@ class ReviewerClient:
         if current is None:
             self._release(proposal_id, "issue not found")
             raise LookupError(f"issue {row['issue_id']} not found")
+        if "comment" in changes and "comment_audience" in before:
+            # A held comment is approved for the place it was going: if that place became more
+            # public meanwhile (a private repo made public), it is drift like any changed field.
+            fn = getattr(self._tracker, "audience", None)
+            current = {**current, "comment_audience": str(
+                current.get("comment_audience") or (fn(row["issue_id"]) if fn else PUBLIC))}
         drift = {f: {"when_proposed": v, "now": current.get(f)} for f, v in before.items() if current.get(f) != v}
         if drift:
             self._release(proposal_id, "issue changed since proposal")
@@ -1067,6 +1074,9 @@ class RoutedReviewerTracker:
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
+
+    def audience(self, issue_id: str) -> str:
+        return self._pick(issue_id).audience(issue_id)
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
         self._pick(issue_id).apply(issue_id, changes, reviewer)
