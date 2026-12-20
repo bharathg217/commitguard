@@ -332,6 +332,9 @@ class AgentClient:
             raise ValueError(f"status must be one of {list(STATUSES)}")
         query = _clean(query or "", "query", 200)
         results = self._tracker.search(query, status, max(1, min(int(limit), 50)))
+        searched = getattr(self._tracker, "search_audiences", None)
+        for a in searched(query) if searched else []:
+            self.remember(a)  # what a search can reveal without returning it (Jira: restricted comments)
         for r in results:
             for a in self._read_audiences(r):
                 self.remember(a)
