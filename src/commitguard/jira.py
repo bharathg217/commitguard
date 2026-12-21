@@ -467,6 +467,13 @@ class RoutedAgentTracker:
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
 
+    def search_audiences(self, query: str) -> list[str]:
+        out: list[str] = []
+        for t in (self._github, self._jira):
+            fn = getattr(t, "search_audiences", None)
+            out += fn(query) if fn is not None else []
+        return out
+
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
 

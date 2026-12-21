@@ -407,6 +407,15 @@ class GitHubAgentTracker:
         if f"{owner}/{repo}".lower() not in self._repos:
             raise PermissionError(f"{owner}/{repo} is not in this server's repository allowlist")
 
+    def search_audiences(self, query: str) -> list[str]:
+        """Who a text search could have read from. GitHub matches the words against the title,
+        body and comments of every allowlisted repository, so even an empty result tells the
+        agent something about each one (no issue there mentions them). A text search counts as
+        a read of every allowlisted repository that isn't public."""
+        if not sanitize_search_text(query):
+            return []
+        return [a for a in (self.repo_audience(*r.split("/", 1)) for r in sorted(self._repos)) if a != PUBLIC]
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
