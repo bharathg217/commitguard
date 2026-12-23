@@ -23,6 +23,37 @@ from typing import Any
 from .metrics import METRICS
 from .store import now
 
+# Agent arguments are logged before they are validated (so refused calls are on the record), and
+# an agent decides how long they are. Every string, list and mapping in a line is bounded, so one
+# call can't write a megabyte line: that floods the disk, and a line over a log store's entry limit
+# (256 KiB in Cloud Logging) may never arrive, taking the record of the attempt with it.
+MAX_LOGGED_TEXT = 500
+MAX_LOGGED_ITEMS = 25
+MAX_LOGGED_DEPTH = 4
+
+
+def bounded(value: Any, depth: int = 0) -> Any:
+    """A copy of a log value with long text cut (noting how much) and long collections shortened."""
+    if isinstance(value, str):
+        if len(value) <= MAX_LOGGED_TEXT:
+            return value
+        return value[:MAX_LOGGED_TEXT] + f"...(+{len(value) - MAX_LOGGED_TEXT} chars)"
+    if depth >= MAX_LOGGED_DEPTH and isinstance(value, (dict, list, tuple, set)):
+        return f"({type(value).__name__} nested too deep, not logged)"
+    if isinstance(value, dict):
+        items = list(value.items())
+        out = {bounded(str(k), depth + 1): bounded(v, depth + 1) for k, v in items[:MAX_LOGGED_ITEMS]}
+        if len(items) > MAX_LOGGED_ITEMS:
+            out["(more keys)"] = len(items) - MAX_LOGGED_ITEMS
+        return out
+    if isinstance(value, (list, tuple, set)):
+        seq = list(value)
+        out_list = [bounded(v, depth + 1) for v in seq[:MAX_LOGGED_ITEMS]]
+        if len(seq) > MAX_LOGGED_ITEMS:
+            out_list.append(f"(+{len(seq) - MAX_LOGGED_ITEMS} more)")
+        return out_list
+    return value
+
 
 class RunLog:
     def __init__(self, path: str | Path | None):
@@ -38,7 +69,7 @@ class RunLog:
             return
         if self.stdout:  # Cloud Logging reads "severity" from JSON lines
             record = {"severity": "INFO" if record.get("outcome") == "ok" else "WARNING", **record}
-        line = json.dumps(record, sort_keys=True, default=str) + "\n"
+        line = json.dumps(bounded(record), sort_keys=True, default=str) + "\n"
         with self._lock:
             if self.stdout:
                 sys.stderr.write(line)
