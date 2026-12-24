@@ -26,6 +26,7 @@ from .store import audit, now
 from .trackers import (
     _NAME,
     AGENT_ALLOW,
+    PUBLIC,
     ApplyUncertain,
     GitHubAgentTracker,
     GitHubHTTP,
@@ -698,6 +699,11 @@ class ReviewerClient:
                 "that needs Touch ID, a PIN or similar for every signature, listed by its fingerprint in "
                 "COMMITGUARD_TOUCH_KEYS. Otherwise give the agent its own tracker account.")
 
+    def _comment_audience(self, issue: dict) -> str:
+        """Who would see a comment on this issue now, worked out as the agent side does."""
+        fn = getattr(self._tracker, "audience", None)
+        return str(issue.get("comment_audience") or (fn(issue["id"]) if fn else PUBLIC))
+
     def _approve_row(self, proposal_id: str, pre: Any, allow_leak: bool) -> dict:
         row = self._claim(proposal_id, "applying", signed_row=pre)
         if pre is not None and proposal_digest(row) != proposal_digest(pre):
@@ -745,7 +751,18 @@ class ReviewerClient:
         if current is None:
             self._release(proposal_id, "issue not found")
             raise LookupError(f"issue {row['issue_id']} not found")
+        # A held comment records the audience it was held for (older ones don't): compared below,
+        # not as an issue field.
+        held_for = before.pop("comment_audience", None) if "comment" in changes else None
         drift = {f: {"when_proposed": v, "now": current.get(f)} for f, v in before.items() if current.get(f) != v}
+        if held_for is not None:
+            try:
+                audience_now = self._comment_audience(current)
+            except Exception as exc:
+                self._release(proposal_id, f"could not read audience: {type(exc).__name__}")
+                raise
+            if audience_now != held_for:
+                drift["comment_audience"] = {"when_proposed": held_for, "now": audience_now}
         if drift:
             self._release(proposal_id, "issue changed since proposal")
             raise ValueError(f"issue changed since this was proposed, re-check before approving: {drift}")
@@ -1067,6 +1084,9 @@ class RoutedReviewerTracker:
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
+
+    def audience(self, issue_id: str) -> str:
+        return self._pick(issue_id).audience(issue_id)
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
         self._pick(issue_id).apply(issue_id, changes, reviewer)
