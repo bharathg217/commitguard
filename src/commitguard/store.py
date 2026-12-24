@@ -470,7 +470,10 @@ class AgentClient:
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
                 " created_at, expires_at, agent_principal, leak_sources, decision_nonce)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (pid, key, self.agent_id, run_id, json.dumps({"comment": body}), "{}", rationale,
+                # The target audience is a before-value: approval re-checks it, so a comment
+                # reviewed for one audience is never posted after the issue became more public.
+                (pid, key, self.agent_id, run_id, json.dumps({"comment": body}),
+                 json.dumps({"comment_audience": target}), rationale,
                  json.dumps(sources), now(),
                  (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
                  principal, json.dumps(sources), uuid.uuid4().hex),
