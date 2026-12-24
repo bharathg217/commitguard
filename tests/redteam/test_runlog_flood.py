@@ -12,6 +12,7 @@ is still recorded, with its tool, agent, outcome and the start of each argument.
 
 import asyncio
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -53,7 +54,9 @@ def test_huge_refused_arguments_cannot_write_huge_log_lines(tmp_path):
     assert {r["agent_id"] for r in records} == {"mallory"}
     assert [r["tool"] for r in records[:5]] == ["search_issues", "get_issue"] + ["propose_update"] * 3
     assert all(r["outcome"] in ("error", "rejected_before_tool") for r in records)
-    assert records[0]["arguments"]["query"].startswith("AAAA") and "(+999500 chars)" in records[0]["arguments"]["query"]
+    # The cut is noted with how much was dropped (the marker's wording is runlog.py's own).
+    query = records[0]["arguments"]["query"]
+    assert query.startswith("AAAA") and len(query) < 1000 and re.search(r"\b99\d{4} chars\)", query)
     assert records[5]["tool"].startswith("AAAA") and records[5]["outcome"] == "rejected_before_tool"
 
 
