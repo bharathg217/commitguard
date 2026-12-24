@@ -427,7 +427,11 @@ class GitHubAgentTracker:
         a read of every allowlisted repository that isn't public."""
         if not sanitize_search_text(query):
             return []
-        return [a for a in (self.repo_audience(*r.split("/", 1)) for r in sorted(self._repos)) if a != PUBLIC]
+        audiences = []
+        for r in sorted(self._repos):
+            owner, name = r.split("/", 1)
+            audiences.append(self.repo_audience(owner, name))
+        return [a for a in audiences if a != PUBLIC]
 
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
