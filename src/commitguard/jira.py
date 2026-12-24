@@ -20,6 +20,7 @@ The display name is returned alongside as ``owner_name`` for people to read.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import time
@@ -180,6 +181,11 @@ class JiraHTTP:
                 if method == "GET":
                     raise RuntimeError(f"Jira unreachable on {method} {bare}: {type(e).__name__}") from None
                 raise ApplyUncertain(f"no answer from Jira on {method} {bare}; the write may have landed") from None
+            except (ValueError, http.client.HTTPException) as e:  # answered, but cut off or not JSON
+                if method == "GET":
+                    raise RuntimeError(f"unreadable answer from Jira on GET {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"unreadable answer from Jira on {method} {bare}; "
+                                     "the write may have landed") from None
         raise RuntimeError("Jira API rate limited; try again later")
 
 

@@ -14,6 +14,7 @@ Backends:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import sqlite3
@@ -266,6 +267,11 @@ class GitHubHTTP:
                 if method == "GET":
                     raise RuntimeError(f"GitHub unreachable on {method} {bare}: {type(e).__name__}") from None
                 raise ApplyUncertain(f"no answer from GitHub on {method} {bare}; the write may have landed") from None
+            except (ValueError, http.client.HTTPException) as e:  # answered, but cut off or not JSON
+                if method == "GET":
+                    raise RuntimeError(f"unreadable answer from GitHub on GET {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"unreadable answer from GitHub on {method} {bare}; "
+                                     "the write may have landed") from None
         raise RuntimeError("GitHub API rate limited; try again later")
 
 
