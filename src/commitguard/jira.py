@@ -382,6 +382,15 @@ class JiraAgentTracker:
     def _issue(self, raw: dict) -> dict:
         return _jira_issue(raw, self._site, self._label_site, self._dc)
 
+    def search_audiences(self, query: str) -> list[str]:
+        """Who a text search could have read from. JQL ``text ~`` also matches comments,
+        including comments restricted to a role or group, so whether an issue comes back (or
+        nothing does) can reveal restricted text the result never shows. A text search counts
+        as a restricted read of every project it covered."""
+        if not sanitize_jql_text(query):
+            return []
+        return [f"jira:{self._label_site}/{p}#restricted" for p in sorted(self._projects)]
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
@@ -472,6 +481,9 @@ class RoutedAgentTracker:
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
+
+    def search_audiences(self, query: str) -> list[str]:
+        return self._jira.search_audiences(query) if self._jira is not None else []
 
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
