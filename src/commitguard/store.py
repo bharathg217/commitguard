@@ -342,7 +342,7 @@ class AgentClient:
         results = self._tracker.search(query, status, max(1, min(int(limit), 50)))
         searched = getattr(self._tracker, "search_audiences", None)
         for a in searched(query) if searched else []:
-            self.remember(a)  # what a search can reveal without returning it (Jira: restricted comments)
+            self.remember(a)  # what a search can reveal without returning it (Jira restricted comments, an empty result)
         for r in results:
             for a in self._read_audiences(r):
                 self.remember(a)
