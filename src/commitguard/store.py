@@ -165,7 +165,15 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
 # U+0085/U+2028/U+2029 start a new line for some bots (JavaScript regexes), and invisible
 # characters (U+2060-2064, U+FEFF) can hide a command at the start of a line.
 _CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u115f\u1160\u180e"
-                      r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0]")
+                      r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0"
+                      # The rest of Unicode's default-ignorable characters, shown as nothing: tag
+                      # characters and variation selectors can spell out whole hidden messages that
+                      # a reviewer would approve without seeing.
+                      r"\u17b4\u17b5\u180b-\u180f\u2065\u206a-\u206f\ufe00-\ufe0d\ufff0-\ufffb"
+                      r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+                      # U+FE0E/FE0F pick text or emoji style: kept only right after a symbol, or in a keycap.
+                      r"|(?<![\u00a9\u00ae\u203c-\u3299\U0001f000-\U0001faff])[\ufe0e\ufe0f]"
+                      r"(?!(?<=[0-9#*].)\u20e3)")
 # A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
 # 24 hex characters, or "<digits>:<uuid>". GitHub Enterprise Managed Users logins end in
 # "_shortcode", and Jira Data Center user names may contain "." "_" "@" "+" "-", so a
