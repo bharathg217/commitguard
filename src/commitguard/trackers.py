@@ -14,6 +14,7 @@ Backends:
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
 import sqlite3
@@ -217,6 +218,10 @@ class GitHubHTTP:
     def __init__(self, token: str, allow: list[tuple[str, re.Pattern]], base: str = DEFAULT_GITHUB_API):
         if not token:
             raise ValueError("a GitHub token is required")
+        if not re.fullmatch(r"[\x21-\x7e]+", token):
+            # Python's HTTP client quotes a bad header in its error, token included, and that
+            # error would reach the agent and the run log. Never echo the value here either.
+            raise ValueError("the GitHub token has unexpected characters (a line break or space around it?)")
         self._token = token
         self._allow = allow
         parsed = urllib.parse.urlsplit(base)
@@ -262,6 +267,11 @@ class GitHubHTTP:
                 if method == "GET":
                     raise RuntimeError(f"GitHub unreachable on {method} {bare}: {type(e).__name__}") from None
                 raise ApplyUncertain(f"no answer from GitHub on {method} {bare}; the write may have landed") from None
+            except (ValueError, http.client.HTTPException) as e:  # answered, but cut off or not JSON
+                if method == "GET":
+                    raise RuntimeError(f"unreadable answer from GitHub on GET {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"unreadable answer from GitHub on {method} {bare}; "
+                                     "the write may have landed") from None
         raise RuntimeError("GitHub API rate limited; try again later")
 
 
@@ -362,7 +372,7 @@ class GitHubAgentTracker:
         self._http = http_cls(token, AGENT_ALLOW, base=self._site.api)
         self._visibility: dict[str, tuple[float, str]] = {}
 
-    def repo_audience(self, owner: str, repo: str) -> str:
+    def repo_audience(self, owner: str, repo: str, fresh: bool = False) -> str:
         """``public`` only when github.com says the repo is public; anything else, including
         an error or no answer, counts as private (fail closed). Labels name the host, so
         acme/app on github.com and on a GitHub Enterprise Server are different places.
@@ -370,10 +380,13 @@ class GitHubAgentTracker:
         On GitHub Enterprise Server and GHE.com, a "public" repository is visible to the
         instance's users, not to the internet, so it is the instance's own audience
         (``github:HOST``), never ``public``: what an agent read there is held before it
-        can be posted on github.com."""
+        can be posted on github.com.
+
+        ``fresh`` skips the cache. Reads use it, after the content is fetched: a repository
+        made private a moment ago must not count as public for what was just read there."""
         name = f"{owner}/{repo}".lower()
         cached = self._visibility.get(name)
-        if cached and time.monotonic() - cached[0] < VISIBILITY_TTL_SECONDS:
+        if not fresh and cached and time.monotonic() - cached[0] < VISIBILITY_TTL_SECONDS:
             return cached[1]
         try:
             meta = self._http.request("GET", f"/repos/{owner}/{repo}") or {}
@@ -407,6 +420,19 @@ class GitHubAgentTracker:
         if f"{owner}/{repo}".lower() not in self._repos:
             raise PermissionError(f"{owner}/{repo} is not in this server's repository allowlist")
 
+    def search_audiences(self, query: str) -> list[str]:
+        """Who a text search could have read from. GitHub matches the words against the title,
+        body and comments of every allowlisted repository, so even an empty result tells the
+        agent something about each one (no issue there mentions them). A text search counts as
+        a read of every allowlisted repository that isn't public."""
+        if not sanitize_search_text(query):
+            return []
+        audiences = []
+        for r in sorted(self._repos):
+            owner, name = r.split("/", 1)
+            audiences.append(self.repo_audience(owner, name))
+        return [a for a in audiences if a != PUBLIC]
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
@@ -420,11 +446,14 @@ class GitHubAgentTracker:
         q = urllib.parse.quote(f"{text} {scope} is:issue{state}".strip())
         res = self._http.request("GET", f"/search/issues?q={q}&per_page={limit}") or {"items": []}
         out = []
+        seen: dict[str, str] = {}  # each repository's visibility, checked once, after the search
         for item in res.get("items", []):
             owner, repo = (s.lower() for s in item.get("repository_url", "").rsplit("/", 2)[-2:])
             if f"{owner}/{repo}" not in self._repos or "pull_request" in item:
                 continue  # never return anything outside the allowlist, whatever the API sent
-            out.append(_gh_issue(item, owner, repo))
+            if f"{owner}/{repo}" not in seen:
+                seen[f"{owner}/{repo}"] = self.repo_audience(owner, repo, fresh=True)
+            out.append({**_gh_issue(item, owner, repo), "read_audiences": [seen[f"{owner}/{repo}"]]})
             if len(out) >= limit:
                 break
         return out
@@ -446,6 +475,8 @@ class GitHubAgentTracker:
                              for c in comments]
         if total > len(comments):
             issue["comments_note"] = f"showing the newest {len(comments)} of {total} comments"
+        # Who could read this, asked after reading it: never a cached "public" for private text.
+        issue["read_audiences"] = [self.repo_audience(owner, repo, fresh=True)]
         return issue
 
     def comment(self, issue_id: str, body: str, agent_id: str) -> dict:

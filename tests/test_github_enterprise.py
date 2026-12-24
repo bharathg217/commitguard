@@ -183,8 +183,10 @@ def test_ghes_agent_talks_only_to_its_own_host(tmp_path):
     a = agent(tmp_path / "q.db", GHES)
     issue = a.get("acme/app#7")
     assert issue["url"] == "https://ghes.corp/acme/app/issues/7" and "ghes.corp" in issue["body"]
-    assert [r["id"] for r in a.search("x")] == ["acme/app#7"]  # evil/repo in the reply is dropped
+    # Comment before searching: a text search also counts as reading acme/secret (search oracle,
+    # 21 Dec 2026), after which this comment would rightly be held instead of posted.
     a.comment("acme/app#7", "Summary: still flaky.", "r1")
+    assert [r["id"] for r in a.search("x")] == ["acme/app#7"]  # evil/repo in the reply is dropped
     assert {base for base, *_ in FakeGitHubHosts.sent} == {GHES}
     [(_, _, path, body)] = [s for s in FakeGitHubHosts.sent if s[1] == "POST"]
     assert path == "/repos/acme/app/issues/7/comments" and body["body"].startswith("```text\n")

@@ -26,6 +26,7 @@ from .store import audit, now
 from .trackers import (
     _NAME,
     AGENT_ALLOW,
+    PUBLIC,
     ApplyUncertain,
     GitHubAgentTracker,
     GitHubHTTP,
@@ -378,6 +379,17 @@ def field_matches(field: str, wanted: Any, current: Any) -> bool:
     return field == "status" and wanted in ("done", "closed") and current in ("done", "closed")
 
 
+def approved_comment(comment: dict, text: str) -> bool:
+    """Is this the comment an approval posts: the whole text, with the approval's attribution?
+    The attribution is the last line (GitHub, Jira) or the author (local demo). An agent's own
+    comment can hold the same text, but never that last line: its own footer follows its text."""
+    body = str(comment.get("body") or "").rstrip()
+    if str(comment.get("author") or "").startswith("agent:approved-by:"):
+        return body == text
+    head, _, footer = body.rpartition("\n")
+    return "approved by " in footer and f"\n{text}\n" in f"\n{head}\n"
+
+
 class SqliteReviewerTracker(SqliteAgentTracker):
     def identity(self) -> str | None:
         return None
@@ -663,6 +675,13 @@ class ReviewerClient:
                                   f"{proposal_id} (with --allow-leak for a new title)")
         return self._approve_row(proposal_id, pre, allow_leak=False)
 
+    def _comment_audience(self, issue_id: str, issue: dict) -> str:
+        """Who would see a comment posted on this issue now (same rule as AgentClient)."""
+        if issue.get("comment_audience"):
+            return str(issue["comment_audience"])
+        fn = getattr(self._tracker, "audience", None)
+        return fn(issue_id) if fn else PUBLIC
+
     def _check_same_tracker(self, row: Any) -> None:
         """The issue id doesn't name its host (acme/app#1 exists on github.com and on any
         GitHub Enterprise Server), so the agent's account says where it was filed. A
@@ -745,6 +764,13 @@ class ReviewerClient:
         if current is None:
             self._release(proposal_id, "issue not found")
             raise LookupError(f"issue {row['issue_id']} not found")
+        if "comment" in changes and "comment_audience" in before:
+            # Where a held comment would land now, worked out as the agent side does.
+            try:
+                current = {**current, "comment_audience": self._comment_audience(row["issue_id"], current)}
+            except Exception as exc:
+                self._release(proposal_id, f"could not check where the comment goes: {type(exc).__name__}")
+                raise
         drift = {f: {"when_proposed": v, "now": current.get(f)} for f, v in before.items() if current.get(f) != v}
         if drift:
             self._release(proposal_id, "issue changed since proposal")
@@ -924,8 +950,9 @@ class ReviewerClient:
         self._check_same_tracker(row)  # never judge a proposal by an issue on another host
         changes = json.loads(row["changes"])
         current = self._tracker.get(row["issue_id"]) or {}
-        posted = [str(c.get("body", "")) for c in current.get("comments", [])]
-        landed = {f: (any(v[:200] in b for b in posted) if f == "comment" else field_matches(f, v, current.get(f)))
+        posted = current.get("comments", [])
+        landed = {f: (any(approved_comment(c, v) for c in posted) if f == "comment"
+                      else field_matches(f, v, current.get(f)))
                   for f, v in changes.items()}
         applied = all(landed.values())
         if any(landed.values()) and not applied:
@@ -1067,6 +1094,9 @@ class RoutedReviewerTracker:
 
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
+
+    def audience(self, issue_id: str) -> str:
+        return self._pick(issue_id).audience(issue_id)
 
     def apply(self, issue_id: str, changes: dict[str, str], reviewer: str) -> None:
         self._pick(issue_id).apply(issue_id, changes, reviewer)

@@ -23,6 +23,53 @@ from typing import Any
 from .metrics import METRICS
 from .store import now
 
+# Agent-chosen values (arguments, unknown tool names, errors that quote them) are cut before
+# they are written: a line must stay small enough for log pipelines to keep it (Cloud Logging
+# takes at most 256 KiB per entry), and json.dumps can turn one character into six bytes.
+MAX_TEXT = 200
+MAX_ITEMS = 20
+MAX_DEPTH = 3
+MAX_LINE = 16 * 1024
+
+
+def _cut(text: str, limit: int = MAX_TEXT) -> str:
+    return text if len(text) <= limit else f"{text[:limit]}...(cut {len(text) - limit} chars)"
+
+
+def _bounded(value: Any, depth: int = 0) -> Any:
+    if isinstance(value, str):
+        return _cut(value)
+    if isinstance(value, dict | list | tuple) and depth >= MAX_DEPTH:
+        return f"(cut: nested {type(value).__name__} of {len(value)} items)"
+    if isinstance(value, dict):
+        items = list(value.items())
+        out = {_cut(str(k), 64): _bounded(v, depth + 1) for k, v in items[:MAX_ITEMS]}
+        if len(items) > MAX_ITEMS:
+            out["..."] = f"(cut {len(items) - MAX_ITEMS} more items)"
+        return out
+    if isinstance(value, list | tuple):
+        seq = [_bounded(v, depth + 1) for v in list(value)[:MAX_ITEMS]]
+        if len(value) > MAX_ITEMS:
+            seq.append(f"(cut {len(value) - MAX_ITEMS} more items)")
+        return seq
+    return value
+
+
+def _line(record: dict[str, Any]) -> str:
+    record = {**record}
+    for field in ("tool", "error"):
+        if isinstance(record.get(field), str):
+            record[field] = _cut(record[field], MAX_TEXT if field == "tool" else 500)
+    if "arguments" in record:
+        record["arguments"] = _bounded(record["arguments"])
+    line = json.dumps(record, sort_keys=True, default=str)
+    if len(line) > MAX_LINE:  # still too big: keep only the argument names
+        args = record.get("arguments")
+        names = sorted(_cut(str(k), 64) for k in args)[:MAX_ITEMS] if isinstance(args, dict) else []
+        record["arguments"] = {"keys": names, "cut": f"arguments were {len(line)} bytes in the log"}
+        line = json.dumps(record, sort_keys=True, default=str)
+    return line + "\n"
+
 
 class RunLog:
     def __init__(self, path: str | Path | None):
@@ -38,7 +85,7 @@ class RunLog:
             return
         if self.stdout:  # Cloud Logging reads "severity" from JSON lines
             record = {"severity": "INFO" if record.get("outcome") == "ok" else "WARNING", **record}
-        line = json.dumps(record, sort_keys=True, default=str) + "\n"
+        line = _line(record)
         with self._lock:
             if self.stdout:
                 sys.stderr.write(line)

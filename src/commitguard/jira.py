@@ -20,6 +20,7 @@ The display name is returned alongside as ``owner_name`` for people to read.
 from __future__ import annotations
 
 import base64
+import http.client
 import json
 import re
 import time
@@ -180,6 +181,11 @@ class JiraHTTP:
                 if method == "GET":
                     raise RuntimeError(f"Jira unreachable on {method} {bare}: {type(e).__name__}") from None
                 raise ApplyUncertain(f"no answer from Jira on {method} {bare}; the write may have landed") from None
+            except (ValueError, http.client.HTTPException) as e:  # answered, but cut off or not JSON
+                if method == "GET":
+                    raise RuntimeError(f"unreadable answer from Jira on GET {bare}: {type(e).__name__}") from None
+                raise ApplyUncertain(f"unreadable answer from Jira on {method} {bare}; "
+                                     "the write may have landed") from None
         raise RuntimeError("Jira API rate limited; try again later")
 
 
@@ -376,6 +382,15 @@ class JiraAgentTracker:
     def _issue(self, raw: dict) -> dict:
         return _jira_issue(raw, self._site, self._label_site, self._dc)
 
+    def search_audiences(self, query: str) -> list[str]:
+        """Who a text search could have read from. JQL ``text ~`` also matches comments,
+        including comments restricted to a role or group, so whether an issue comes back (or
+        nothing does) can reveal restricted text the result never shows. A text search counts
+        as a restricted read of every project it covered."""
+        if not sanitize_jql_text(query):
+            return []
+        return [f"jira:{self._label_site}/{p}#restricted" for p in sorted(self._projects)]
+
     def search(self, query: str, status: str | None, limit: int) -> list[dict]:
         if status is not None and status not in STATUSES:
             raise ValueError(f"status must be one of {list(STATUSES)}")
@@ -467,8 +482,21 @@ class RoutedAgentTracker:
     def get(self, issue_id: str) -> dict | None:
         return self._pick(issue_id).get(issue_id)
 
+    def search_audiences(self, query: str) -> list[str]:
+        out: list[str] = []
+        for t in (self._github, self._jira):
+            fn = getattr(t, "search_audiences", None)
+            out += fn(query) if fn is not None else []
+        return out
+
     def audience(self, issue_id: str) -> str:
         return self._pick(issue_id).audience(issue_id)
+
+    def repo_audience(self, owner: str, repo: str) -> str:
+        """Who can read a GitHub repository (for release reads); only the GitHub side can say."""
+        if self._github is None:
+            raise PermissionError("GitHub is not configured on this server")
+        return str(self._github.repo_audience(owner, repo))
 
     def principal(self) -> str | None:
         found = [t.principal() for t in (self._github, self._jira) if t is not None]

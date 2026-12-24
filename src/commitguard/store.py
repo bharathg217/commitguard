@@ -165,7 +165,15 @@ def audit(conn: sqlite3.Connection, actor: str, action: str, detail: dict[str, A
 # U+0085/U+2028/U+2029 start a new line for some bots (JavaScript regexes), and invisible
 # characters (U+2060-2064, U+FEFF) can hide a command at the start of a line.
 _CONTROL = re.compile(r"[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u034f\u115f\u1160\u180e"
-                      r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0]")
+                      r"\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\uffa0"
+                      # The rest of Unicode's default-ignorable characters, shown as nothing: tag
+                      # characters and variation selectors can spell out whole hidden messages that
+                      # a reviewer would approve without seeing.
+                      r"\u17b4\u17b5\u180b-\u180f\u2065\u206a-\u206f\ufe00-\ufe0d\ufff0-\ufffb"
+                      r"\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+                      # U+FE0E/FE0F pick text or emoji style: kept only right after a symbol, or in a keycap.
+                      r"|(?<![\u00a9\u00ae\u203c-\u3299\U0001f000-\U0001faff])[\ufe0e\ufe0f]"
+                      r"(?!(?<=[0-9#*].)\u20e3)")
 # A GitHub login, or a Jira Cloud account id (Jira Cloud has no usernames):
 # 24 hex characters, or "<digits>:<uuid>". GitHub Enterprise Managed Users logins end in
 # "_shortcode", and Jira Data Center user names may contain "." "_" "@" "+" "-", so a
@@ -332,6 +340,9 @@ class AgentClient:
             raise ValueError(f"status must be one of {list(STATUSES)}")
         query = _clean(query or "", "query", 200)
         results = self._tracker.search(query, status, max(1, min(int(limit), 50)))
+        searched = getattr(self._tracker, "search_audiences", None)
+        for a in searched(query) if searched else []:
+            self.remember(a)  # what a search can reveal unreturned (restricted comments, empty results)
         for r in results:
             for a in self._read_audiences(r):
                 self.remember(a)
@@ -363,7 +374,15 @@ class AgentClient:
             sources = private_reads  # a link is a way out, even inside the same private place
         if sources:
             return self._hold_comment(issue["id"], body, target, sources, run_id)
-        result = self._tracker.comment(issue["id"], body, self.agent_id)
+        try:
+            result = self._tracker.comment(issue["id"], body, self.agent_id)
+        except Exception as exc:
+            # A timeout, a 5xx or an unreadable answer: the comment may be on the issue anyway,
+            # so the audit log must hold it. Only the error's type: its text isn't ours.
+            audit(self._conn, f"agent:{self.agent_id}", "comment_unconfirmed",
+                  {"issue": issue["id"], "run": run_id, "body": body, "error": type(exc).__name__})
+            self._conn.commit()
+            raise
         audit(self._conn, f"agent:{self.agent_id}", "comment",
               {"issue": issue["id"], "run": run_id, "body": body, **result})
         self._conn.commit()
@@ -421,11 +440,19 @@ class AgentClient:
             raise PermissionError("releases aren't set up on this server (COMMITGUARD_GITHUB_TOKEN and "
                                   "COMMITGUARD_GITHUB_REPOS are needed)")
         # What the agent reads to check a release is part of a repository: the leak guard remembers it.
+        # When the issue tracker can't say who may read the repository (Jira for issues, the demo
+        # tracker, or a routed tracker without GitHub), the read counts as private (fail closed).
         try:
             owner, name = repo.lower().split("/", 1)
-            fn = getattr(self._tracker, "repo_audience", None)
-            if fn is not None and f"{owner}/{name}" in self._releases.repos:
-                self.remember(fn(owner, name))
+            if f"{owner}/{name}" in self._releases.repos:
+                fn = getattr(self._tracker, "repo_audience", None)
+                label = None
+                if fn is not None:
+                    try:
+                        label = fn(owner, name)
+                    except PermissionError:
+                        label = None
+                self.remember(label or f"github:{self._releases.site.host}/{owner}/{name}")
         except ValueError:
             pass  # file_release refuses a malformed repo below
         principal = None
@@ -470,7 +497,10 @@ class AgentClient:
                 "INSERT INTO proposals (id, issue_id, agent_id, run_id, changes, before, rationale, evidence,"
                 " created_at, expires_at, agent_principal, leak_sources, decision_nonce)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (pid, key, self.agent_id, run_id, json.dumps({"comment": body}), "{}", rationale,
+                # The target audience is a before-value: approval re-checks it, so a comment
+                # reviewed for one audience is never posted after the issue became more public.
+                (pid, key, self.agent_id, run_id, json.dumps({"comment": body}),
+                 json.dumps({"comment_audience": target}), rationale,
                  json.dumps(sources), now(),
                  (datetime.now(UTC) + timedelta(days=PROPOSAL_TTL_DAYS)).isoformat(timespec="seconds"),
                  principal, json.dumps(sources), uuid.uuid4().hex),
