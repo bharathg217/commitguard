@@ -182,8 +182,13 @@ _SLASH_COMMAND = re.compile(r"(?m)^[\s>*+\-]*[/.!][A-Za-z][\w-]*")
 # An address someone could visit: after a private read, a comment carrying one is held,
 # even though GitHub shows agent text as inert code (a person or a bot could still follow it).
 # Checked on the text with HTML entities decoded.
+# A host name with no scheme counts as soon as a path, port or query follows it
+# ("evil.example/c?d=..."), exactly like "www." does; a file name such as "store.py" or
+# "store.py:233" alone does not.
 _LINK = re.compile(r"(?<![a-z0-9+.\-])[a-z][a-z0-9+.\-]*:[/\\]|(?:^|[\s(<\[\"'])(?://|\\\\)\S|\bwww\.|"
-                   r"\b(?:mailto|data|javascript|tel|https?):|\b\d{1,3}(?:\.\d{1,3}){3}\b", re.IGNORECASE)
+                   r"\b(?:mailto|data|javascript|tel|https?):|\b\d{1,3}(?:\.\d{1,3}){3}\b|"
+                   r"(?<![\w.@/\-])(?:[a-z0-9](?:[a-z0-9\-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}(?::[0-9]{1,5})?(?:/|\?\S)",
+                   re.IGNORECASE)
 _BARE_EMAIL = re.compile(r"(?<![^\s@])[^\s@]+@[A-Za-z0-9\-]+\.[A-Za-z0-9.\-]+")
 _EMAIL = re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9][A-Za-z0-9._%+\-]*@"
                     r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?)*"
