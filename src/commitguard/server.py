@@ -35,6 +35,24 @@ INSTRUCTIONS = (
 )
 
 
+MAX_LOGGED_CHARS = 300  # above every valid text argument (issue ids 220, titles 200, queries 200)
+MAX_LOGGED_ITEMS = 20
+
+
+def _clip(value: Any) -> Any:
+    """An argument as the run log keeps it: strings cut to MAX_LOGGED_CHARS (noting how much
+    was cut), dicts and lists to MAX_LOGGED_ITEMS. A refused call can carry up to the request
+    cap; logging it whole would let a looping agent fill the disk under the log and the audit."""
+    if isinstance(value, str):
+        cut = len(value) - MAX_LOGGED_CHARS
+        return value if cut <= 0 else f"{value[:MAX_LOGGED_CHARS]}...(+{cut} chars)"
+    if isinstance(value, dict):
+        return {_clip(str(k)): _clip(v) for k, v in list(value.items())[:MAX_LOGGED_ITEMS]}
+    if isinstance(value, (list, tuple)):
+        return [_clip(v) for v in list(value)[:MAX_LOGGED_ITEMS]]
+    return value
+
+
 def backends_from_env() -> set[str]:
     """COMMITGUARD_BACKEND: sqlite (default), github, jira, or github,jira for both."""
     names = {b.strip().lower() for b in os.environ.get("COMMITGUARD_BACKEND", "sqlite").split(",") if b.strip()}
@@ -144,7 +162,7 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
                        "error": str(exc), "latency_ms": None})
             raise ToolError(str(exc)) from None
         try:
-            with log.call(session_run_id, client.agent_id, tool, args), db_lock:
+            with log.call(session_run_id, client.agent_id, tool, _clip(args)), db_lock:
                 yield client
         except (LookupError, ValueError, PermissionError, TypeError) as exc:
             raise ToolError(str(exc)) from None
@@ -163,8 +181,8 @@ def build_server(db_path: str, agent_id: str, runlog: RunLog | None = None,
                 # Name the caller, not this server's default agent: with agent keys, a probe for
                 # a write tool must be pinned on the key that sent it.
                 ctx = kwargs.get("context", args[0] if args else None)
-                log.write({"at": now(), "run_id": session_run_id, "agent_id": caller(ctx), "tool": name,
-                           "arguments": {"keys": sorted((arguments or {}).keys())[:20]},
+                log.write({"at": now(), "run_id": session_run_id, "agent_id": caller(ctx), "tool": _clip(name),
+                           "arguments": {"keys": _clip(sorted((arguments or {}).keys())[:20])},
                            "outcome": "rejected_before_tool", "error": f"{type(exc).__name__}: {str(exc)[:300]}",
                            "latency_ms": None})
             raise
