@@ -23,6 +23,8 @@ from typing import Any
 from .metrics import METRICS
 from .store import now
 
+MAX_ERROR_CHARS = 1000
+
 
 class RunLog:
     def __init__(self, path: str | Path | None):
@@ -56,7 +58,7 @@ class RunLog:
             yield rec
         except Exception as exc:  # recorded, then re-raised to the caller
             rec["outcome"] = "error"
-            rec["error"] = f"{type(exc).__name__}: {exc}"
+            rec["error"] = f"{type(exc).__name__}: {exc}"[:MAX_ERROR_CHARS]  # messages can echo agent input
             raise
         finally:
             rec["latency_ms"] = round((time.perf_counter() - start) * 1000, 2)
