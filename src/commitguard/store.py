@@ -252,9 +252,13 @@ def prepare_comment(body: str) -> str:
     # Many bots match a trigger anywhere in a comment (contains('/approve')), so any occurrence
     # is refused, however it is glued to the text around it, inside a link or not.
     lowered = folded.casefold()
+    # NFKC composes a combining mark with the letter before it ("/approve" + U+0301 ->
+    # "/apprové"), so the folded text can lose a trigger the raw text, which bots read, still
+    # holds. With every mark dropped after NFKD, the text contains each trigger the raw text does.
+    bare = "".join(c for c in unicodedata.normalize("NFKD", body) if not unicodedata.combining(c)).casefold()
     extra = [t.strip().casefold() for t in os.environ.get("COMMITGUARD_COMMENT_TRIGGERS", "").split(",") if t.strip()]
     for trigger in (*DEFAULT_TRIGGERS, *extra):
-        if trigger in lowered:
+        if trigger in lowered or trigger in bare:
             raise ValueError(f"comments can't contain the bot command '{trigger}'; rephrase it")
     # A zero-width space after every @ (and @ written as an HTML entity) that isn't part of an
     # email address: no mention is created and nobody is notified.
