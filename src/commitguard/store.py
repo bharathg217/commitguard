@@ -231,10 +231,16 @@ def validate_changes(changes: dict) -> dict[str, str]:
 
 
 def _has_address(body: str) -> bool:
-    text = html.unescape(html.unescape(unicodedata.normalize("NFKC", body)))  # double-encoded too
-    # Drop combining and format characters, and read ideographic full stops as dots.
-    text = "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Cf")).replace("\u3002", ".")
-    return bool(_LINK.search(text) or _EMAIL.search(text) or _BARE_EMAIL.search(text))
+    folded = html.unescape(html.unescape(unicodedata.normalize("NFKC", body)))  # double-encoded too
+    # NFKC joins a combining mark to the letter before it ("https" + U+0301 -> "httpś"), where it
+    # can't be dropped, so the decomposed form (every mark on its own, entities decoded) is read too.
+    split = unicodedata.normalize("NFKD", html.unescape(html.unescape(unicodedata.normalize("NFKD", body))))
+    for text in (folded, split):
+        # Drop combining and format characters, and read ideographic full stops as dots.
+        text = "".join(c for c in text if unicodedata.category(c) not in ("Mn", "Cf")).replace("\u3002", ".")
+        if _LINK.search(text) or _EMAIL.search(text) or _BARE_EMAIL.search(text):
+            return True
+    return False
 
 
 def prepare_comment(body: str) -> str:
