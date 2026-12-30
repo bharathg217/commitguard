@@ -275,7 +275,7 @@ def wiki_agent_comment(body: str, footer: str) -> str:
     return "{noformat}\n" + body + "\n{noformat}\n" + wiki_footer(footer)
 
 
-_FIELDS = "summary,assignee,duedate,status,project,security"
+_FIELDS = "summary,assignee,duedate,status,project,security,resolution"
 # User names and keys as CommitGuard accepts them from Jira Data Center: no separators
 # that would let one value read as two (",", "#", ":") and no spaces.
 _DC_USER = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,254}", re.ASCII)
@@ -304,8 +304,11 @@ def _jira_issue(raw: dict, site: str, label_site: str | None = None, dc: bool = 
         "due_date": f.get("duedate"),
         "status": jira_status(f.get("status")),
         "url": f"{site}/browse/{raw['key']}",
+        # The resolution is added only when set, so an unresolved issue's fingerprint is unchanged:
+        # a Done -> Done transition to "Won't Do" changes no status, but it is a person's decision.
         "fingerprint": fingerprint((f.get("status") or {}).get("id"), owner_id,
-                                   f.get("duedate"), f.get("summary"), security),
+                                   f.get("duedate"), f.get("summary"), security,
+                                   *([resolution] if (resolution := (f.get("resolution") or {}).get("id")) else [])),
         "read_audiences": [label],
         # Comments added through the REST API on a service-management project can be
         # visible to the customer, so treat that target as public.

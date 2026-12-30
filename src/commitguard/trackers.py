@@ -335,8 +335,12 @@ def _gh_issue(raw: dict, owner: str, repo: str) -> dict:
         "due_date": due,
         "status": status,
         "url": raw.get("html_url"),
+        # A closed issue's close reason (completed, not planned, duplicate) is a person's decision
+        # too; added only when closed, so an open issue's fingerprint is unchanged.
         "fingerprint": fingerprint(raw.get("state"), raw.get("title"), sorted(labels),
-                                   sorted(a.get("login", "") for a in raw.get("assignees") or [])),
+                                   sorted(a.get("login", "") for a in raw.get("assignees") or []),
+                                   *([raw.get("state_reason")] if raw.get("state") == "closed"
+                                     and raw.get("state_reason") else [])),
     }
 
 
