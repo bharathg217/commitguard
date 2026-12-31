@@ -195,11 +195,33 @@ DEFAULT_TRIGGERS = ("/approve", "/lgtm", "/merge", "/deploy", ".deploy", "/close
 _MENTION_LIKE = re.compile(r"@|&#0*64;|&#x0*40;|&commat;", re.IGNORECASE)
 
 
+# Variation selectors render as nothing, so 16 of them hide any bytes (one per hex nibble) from
+# the person who reads a held comment or a new title; so do format characters (category Cf).
+_SELECTOR = re.compile(r"[\u180b-\u180d\u180f\ufe00-\ufe0f\U000e0100-\U000e01ef]")
+
+
+def _has_hidden(value: str) -> bool:
+    """A format character, or a variation selector other than one U+FE0E/U+FE0F right after a
+    symbol (the emoji or text style of "\u26a0\ufe0f")."""
+    for i, c in enumerate(value):
+        if c.isascii():
+            continue
+        if _SELECTOR.match(c):
+            if c in "\ufe0e\ufe0f" and i > 0 and unicodedata.category(value[i - 1]) == "So":
+                continue
+            return True
+        if unicodedata.category(c) == "Cf":
+            return True
+    return False
+
+
 def _clean(value: str, field: str, max_len: int) -> str:
     if not isinstance(value, str):
         raise ValueError(f"{field} must be text")
     if _CONTROL.search(value):
         raise ValueError(f"{field} contains control or bidirectional characters")
+    if _has_hidden(value):
+        raise ValueError(f"{field} contains invisible format characters or variation selectors")
     value = value.strip()
     if len(value) > max_len:
         raise ValueError(f"{field} is over {max_len} characters")
