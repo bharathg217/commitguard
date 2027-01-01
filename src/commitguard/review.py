@@ -26,6 +26,7 @@ from .store import audit, now
 from .trackers import (
     _NAME,
     AGENT_ALLOW,
+    STATUSES,
     ApplyUncertain,
     GitHubAgentTracker,
     GitHubHTTP,
@@ -998,8 +999,16 @@ class JiraReviewerTracker(JiraAgentTracker):
         res = self._http.request("GET", f"{self._api}/issue/{key}/transitions") or {}
         options = res.get("transitions", [])
         exact = [t for t in options if jira_status({"name": (t.get("to") or {}).get("name", "")}) == target]
-        by_cat = [t for t in options
-                  if ((t.get("to") or {}).get("statusCategory") or {}).get("key") == _STATUS_CATEGORY.get(target)]
+        # The category is only a fallback for statuses CommitGuard has no name for ("Resolved"):
+        # never a status that is itself another CommitGuard status ("Blocked" is in the same
+        # category as in_progress), which the reviewer did not approve. Done and closed are one.
+        same = {"done", "closed"} if target in ("done", "closed") else {target}
+
+        def named_other(t: dict) -> bool:
+            name = jira_status({"name": (t.get("to") or {}).get("name", "")})
+            return name in STATUSES and name not in same
+        by_cat = [t for t in options if not named_other(t)
+                  and ((t.get("to") or {}).get("statusCategory") or {}).get("key") == _STATUS_CATEGORY.get(target)]
         pick = exact if exact else by_cat
         if len(pick) != 1:
             names = sorted({(t.get("to") or {}).get("name", "?") for t in options})
